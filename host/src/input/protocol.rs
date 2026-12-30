@@ -573,7 +573,9 @@ mod tests {
         assert!(!grant.touch && !grant.pen && !grant.eraser && grant.keyboard);
         assert!(grant.any_enabled());
         assert!(negotiate_input(Some(&all_tools_request), &keyboard_only, false).is_none());
-        assert!(negotiate_input(Some(&all_tools_request), &InputAvailability::none(), true).is_none());
+        assert!(
+            negotiate_input(Some(&all_tools_request), &InputAvailability::none(), true).is_none()
+        );
     }
 
     #[test]

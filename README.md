@@ -12,16 +12,22 @@ low-latency virtual second monitor over a USB-C cable.
 - **Protocol:** versioned framing documented in [`protocol/README.md`](protocol/README.md).
   M3 adds optional `hello.device` physical-mode/refresh capabilities without
   changing protocol v1 framing.
-- **Version:** `0.4.0-m4` (host binary, Android APK, README, dist manifest).
+- **Version:** `0.5.0-m5` (host binary, Android APK, README, dist manifest).
 
-## Status: M4 — touch and stylus input
+## Status: M5 — keyboard, gestures, and touch/stylus input
 
-M4 adds touch, active-stylus, and eraser input over the existing client → host
-JSON channel without changing video framing or protocol version 1. Touch maps
-to the Hyprland pointer on the owned `vt-*` output; stylus pressure/tilt/hover
-maps to an ephemeral host-run-scoped uinput tablet. Input is negotiated through
-optional `hello.input` / `stream_start.input` fields and is never required for
-streaming (see `protocol/README.md` and `docs/m4-architecture.md`).
+M5 adds hardware-keyboard capture and host-side two-finger scroll gestures on
+top of M4's touch/active-stylus/eraser input, over the existing client → host
+JSON channel without changing video framing or protocol version 1. Key events
+use Linux evdev keycodes and a shared host-run-scoped uinput keyboard; gestures
+are interpreted host-side from existing multi-touch `input` messages (scroll on
+the pointer's mouse, no new message type). Soft keyboard/IME is deferred (M6).
+Touch maps to the Hyprland pointer on the owned `vt-*` output; stylus
+pressure/tilt/hover maps to an ephemeral uinput tablet. Input is negotiated
+through optional `hello.input` / `stream_start.input` fields and is never
+required for streaming; a keyboard-only grant still emits `stream_start.input`
+with `"keyboard":true` and streams video normally (see `protocol/README.md` and
+`docs/m5-architecture.md`).
 
 Host input flags on `start`:
 
@@ -30,15 +36,19 @@ Host input flags on `start`:
   video-only.
 - `--input-sink auto|fake` and `--input-log PATH`: `fake` never opens
   `/dev/uinput` or the Hyprland IPC pointer path; it writes deterministic JSONL
-  actions (`pointer_move`, `pointer_button`, `modifiers`, `tablet`,
-  `release_all`) to `PATH` (created/truncated `0600`).
+  actions (`pointer_move`, `pointer_button`, `modifiers`, `tablet`, `key`,
+  `scroll`, `release_all`) to `PATH` (created/truncated `0600`).
 - `--palm-rejection pen|off` (default `pen`) and `--palm-guard-ms N` (default
   `150`, range `0..=2000`): pen-priority palm suppression with settling guard.
-- `--force-no-input touch|pen|all` (or `VT_FAKE_NO_INPUT=touch|pen|all`):
-  deterministic backend-unavailable simulation, distinct from `--input off`.
-  Logs `input: backend ... touch=unavailable pen=unavailable ...`, omits or
-  narrows the grant, creates no device for the forced backend, and still
-  streams video.
+- `--scroll-threshold-px N` (default `4`, range `0..=10000`): minimum centroid
+  movement before a two-finger scroll action is emitted.
+- `--force-no-input touch|pen|keyboard|all` (or
+  `VT_FAKE_NO_INPUT=touch|pen|keyboard|all`): deterministic backend-unavailable
+  simulation, distinct from `--input off`. Logs `input: backend ...
+  touch=unavailable pen=unavailable keyboard=unavailable ...`, omits or narrows
+  the grant, creates no device for the forced backend, and still streams video.
+  The whole `stream_start.input` object is omitted only when no capability
+  (touch, pen, eraser, or keyboard) is granted.
 - Fake-sink geometry for `--source test-pattern --no-adb` is pinned at virtual
   origin `0,0` with the negotiated stream `width x height` and scale `1`
   (pen mapping `output`); see `docs/m4-findings.md`. This makes
@@ -281,14 +291,18 @@ ffprobe -v error -select_streams v:0 -count_frames \
   `tunnel restored:`, `app relaunched:`. `color=bt709/tv` appears on
   `stream_start:`, `streaming`, periodic `stream:`, and `stream summary:`.
 
-## Touch and stylus input (M4)
+## Keyboard, gestures, and touch/stylus input (M5)
 
 ```sh
 # Deterministic device-free input test (never moves the real cursor)
 ./target/release/vt-host start --source test-pattern --no-adb \
   --input-sink fake --input-log /tmp/vt-actions.jsonl
 
-# Deterministic capability fallback (video still streams, no input grant)
+# Deterministic capability fallback (video still streams; partial grants narrow)
+./target/release/vt-host start --source test-pattern --no-adb \
+  --input-sink fake --input-log /tmp/vt-actions.jsonl --force-no-input keyboard
+
+# No capability at all: stream_start.input is omitted, video still streams
 ./target/release/vt-host start --source test-pattern --no-adb \
   --input-sink fake --input-log /tmp/vt-actions.jsonl --force-no-input all
 
@@ -296,15 +310,18 @@ ffprobe -v error -select_streams v:0 -count_frames \
 ./target/release/vt-host start --input off
 ```
 
-Input markers on stderr: `input: backend ...`, `input: session ...`,
-`input: pen mapping=... rect=...`, `input: released ...`, periodic
-`input stats: ...`, and final `input summary: ...` (pinned in
-`docs/m4-architecture.md` §7.6). Accepted input is only processed after
-authentication, a compatible `stream_start.input` grant, and `ready`;
-malformed input never closes the video session. M5 adds hardware-keyboard
-(`key`) and two-finger scroll gestures. Real-device limits: landscape only,
-no barrel buttons, no pinch/zoom or soft keyboard/IME (deferred), pen-priority
-palm rejection only (no size heuristics).
+Input markers on stderr: `input: backend ... keyboard=... gesture=...`,
+`input: session ... keyboard=... gesture=...`, `input: pen mapping=... rect=...`,
+`input: released ...`, periodic `input stats: ... keys=... scroll_events=...`,
+and final `input summary: ...` (pinned in `docs/m4-architecture.md` §7.6 and
+`docs/m5-architecture.md`). Accepted input/key events are only processed after
+authentication, a compatible `stream_start.input` grant, and `ready`; malformed
+input/key lines never close the video session. Keyboard is granted whenever the
+uinput keyboard backend is available and requested; even with touch and pen
+unavailable, the host still emits `stream_start.input` with `"keyboard":true`.
+Real-device limits: landscape only, barrel buttons unsupported, pen-priority
+palm rejection only (no size heuristics), hardware keyboard only (soft
+keyboard/IME deferred), two-finger scroll only (no pinch/zoom).
 
 ## Color verification chart and soak stimulus
 
@@ -416,7 +433,11 @@ M4 tests cover protocol validation/negotiation, pure geometry/router/palm
 state machines, fake-sink JSONL schema and exact synthetic coordinates,
 capability matrix/old/new client compatibility, `--input off`,
 `--force-no-input` partial/all fallback with video continuing, and
-release/reconnect cleanup over loopback.
+release/reconnect cleanup over loopback. M5 tests cover the `key` protocol and
+evdev validation, keyboard/scroll router behavior, fake-sink `key`/`scroll`
+actions and counters, `--force-no-input keyboard`/`all` capability fallback,
+keyboard-only grants with video continuing, release-all/reconnect cleanup, and
+Android JVM `KeyMapper`/grant tests.
 
 ## Repository layout
 

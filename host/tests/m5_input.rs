@@ -679,8 +679,7 @@ fn keyboard_capability_matrix_off_force_no_input_and_keyboard_only() {
         assert_eq!(start_value["input"]["pen"], false, "{start_value}");
         assert_eq!(start_value["input"]["eraser"], false, "{start_value}");
         assert_eq!(
-            start_value["input"]["coordinate_space"],
-            "video_content",
+            start_value["input"]["coordinate_space"], "video_content",
             "{start_value}"
         );
         assert!(wait_until(Duration::from_secs(2), || {
@@ -724,10 +723,8 @@ fn keyboard_capability_matrix_off_force_no_input_and_keyboard_only() {
         assert!(summary1.contains("scroll_events=0"), "{summary1}");
         let actions = read_actions(&actions_path);
         assert!(
-            !actions
-                .iter()
-                .any(|a| a["session"] == session1.as_str()
-                    && (a["action"] == "pointer_move" || a["action"] == "scroll")),
+            !actions.iter().any(|a| a["session"] == session1.as_str()
+                && (a["action"] == "pointer_move" || a["action"] == "scroll")),
             "touch acted without a grant: {actions:?}"
         );
 
