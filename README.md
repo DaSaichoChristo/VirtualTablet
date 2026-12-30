@@ -132,9 +132,13 @@ M2/M1 measurements are in [`docs/m1-findings.md`](docs/m1-findings.md) and
   authorized. Use a **data-capable** USB cable; charge-only cables do not
   enumerate.
 - For real touch/stylus input: `/dev/uinput` writable by the desktop user
-  (e.g. `uinput` module loaded, udev rule
-  `KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660"`, user in
-  the `input` group and re-logged in) and a Hyprland IPC socket under
+  (`uinput` module loaded; udev rule
+  `KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660"` and the
+  user in that group). On systems with `brltty` installed, its udev rule adds
+  an ACL that denies the group — fix by appending
+  `RUN+="/usr/bin/setfacl -m g::rw /dev/$name"` to your uinput rule (or use a
+  group you're already in, e.g. `GROUP="wheel"`) so a re-login isn't required.
+  The host also needs the Hyprland IPC socket under
   `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/`. Do not run the host
   as root; fake-sink runs need neither.
 
@@ -207,6 +211,12 @@ Useful options:
 
 # Larger desktop content on the tablet (HiDPI display scaling)
 ./target/release/vt-host start --scale 1.5
+
+# Stable virtual-output name (default vt-tablet) + explicit placement
+./target/release/vt-host start --name vt-tablet --position 3840x0
+
+# Show the on-tablet stats overlay (default hidden)
+./target/release/vt-host start --show-stats
 
 # Different bitrate/encoder
 ./target/release/vt-host start --bitrate 12M --encoder x264
