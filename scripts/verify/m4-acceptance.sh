@@ -472,7 +472,7 @@ for lineno, line in enumerate(text.splitlines(), 1):
             latency_errors.append(f"line{lineno}:{kind}:nonfinite_or_negative")
         if avg > mx:
             latency_errors.append(f"line{lineno}:{kind}:avg>max({avg}>{mx})")
-        vals = [int(m.group(i)) for i in range(3, 7)]
+        vals = [int(m.group(i)) for i in range(3, 8)]
         if any(v < 0 for v in vals):
             counter_errors.append(f"line{lineno}:{kind}:negative")
     elif line.startswith("input:"):
@@ -596,7 +596,6 @@ relevant_processes() {
   {
     pgrep -a -x vt-host 2>/dev/null || true
     pgrep -a -x ffmpeg 2>/dev/null | grep -E 'h264_vaapi|libx264|rawvideo.*pipe:0|pipe:1' || true
-    pgrep -af 'm4-acceptance\.sh' 2>/dev/null | grep -v "$$" || true
   } | sort -n
 }
 
@@ -921,16 +920,16 @@ assert_fake_sink_argv() {
   local saw_sink=0 saw_log=0 saw_noadb=0 a
   for a in "$@"; do
     case "$a" in
-      --input-sink) ;;
-      --input-log) ;;
       --no-adb) saw_noadb=1 ;;
     esac
   done
-  # Validate explicit pairs are present; no auto/real sink allowed.
-  printf '%s\n' "$@" | grep -q -- '--input-sink' && saw_sink=1
-  printf '%s\n' "$@" | grep -q -- '--input-log' && saw_log=1
+  if printf '%s\n' "$@" | grep -q -- '--input-sink'; then saw_sink=1; fi
+  if printf '%s\n' "$@" | grep -q -- '--input-log'; then saw_log=1; fi
   if printf '%s\n' "$@" | grep -A1 -- '--input-sink' | grep -qE '(^|[[:space:]])auto([[:space:]]|$)'; then
     die "refusing non-fake --input-sink in automated acceptance"
+  fi
+  if ! printf '%s\n' "$@" | grep -A1 -- '--input-sink' | grep -qE '(^|[[:space:]])fake([[:space:]]|$)'; then
+    die "refusing automated host argv without --input-sink fake"
   fi
   if (( saw_sink != 1 || saw_log != 1 || saw_noadb != 1 )); then
     die "automated host argv must include --input-sink fake --input-log <run>/actions.jsonl --no-adb"
@@ -1159,6 +1158,9 @@ while [[ $# -gt 0 ]]; do
       shift
       [[ $# -gt 0 ]] || die "--seconds requires a value"
       [[ "$1" =~ ^[0-9]+$ ]] || die "--seconds must be an integer"
+      if (( $1 < 1 || $1 > 7200 )); then
+        die "--seconds must be in 1..7200"
+      fi
       CONCURRENCY_SECONDS="$1"
       CONCURRENCY_SECONDS_CLI=1
       ;;
