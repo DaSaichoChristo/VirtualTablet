@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use vt_host::protocol::{
     decode_media_header, encode_client_line, ClientMessage, ColorInfo, DeviceInfo, HostMessage,
-    PROTOCOL_VERSION,
+    InputRequest, PROTOCOL_VERSION,
 };
 use vt_host::state::{self, HostState};
 
@@ -65,13 +65,17 @@ if [ "$1" = "-j" ] && [ "$2" = "monitors" ]; then
     w=1920
     h=1200
     r=60.0
+    sc=1
     if [ -f "$DIR/mode" ]; then
       set -- $(cat "$DIR/mode")
       w=$1
       h=$2
       r=$3
     fi
-    printf ',{"id":99,"name":"%s","width":%s,"height":%s,"refreshRate":%s,"scale":1}' "$name" "$w" "$h" "$r"
+    if [ -f "$DIR/scale" ]; then
+      sc=$(cat "$DIR/scale")
+    fi
+    printf ',{"id":99,"name":"%s","width":%s,"height":%s,"refreshRate":%s,"scale":%s}' "$name" "$w" "$h" "$r" "$sc"
   fi
   printf ']\n'
   exit 0
@@ -86,12 +90,13 @@ if [ "$1" = "output" ] && [ "$2" = "create" ]; then
 fi
 if [ "$1" = "output" ] && [ "$2" = "remove" ]; then
   if [ -f "$DIR/created" ] && [ "$(cat "$DIR/created")" = "$3" ]; then
-    rm -f "$DIR/created" "$DIR/mode"
+    rm -f "$DIR/created" "$DIR/mode" "$DIR/scale"
   fi
   exit 0
 fi
 if [ "$1" = "eval" ]; then
   printf '%s\n' "$2" | sed -n 's/.*mode = "\([0-9][0-9]*\)x\([0-9][0-9]*\)@\([0-9][0-9]*\)".*/\1 \2 \3/p' > "$DIR/mode"
+  printf '%s\n' "$2" | sed -n 's/.*scale = \([0-9][0-9.]*\).*/\1/p' > "$DIR/scale"
   exit 0
 fi
 exit 0
@@ -347,7 +352,9 @@ fn fixed_mode_no_adb_streams_requested_mode_and_writes_stats() {
     assert!(log.contains("mode: no-adb test-pattern"), "log:\n{log}");
     assert!(read_optional(&tmp.path.join("hypr.log")).is_empty());
     assert!(read_optional(&tmp.path.join("adb.log")).is_empty());
-    assert!(!state::state_path(&runtime).exists());
+    let stopped_state = state::read_state(&runtime).unwrap().unwrap();
+    assert!(stopped_state.stopped);
+    assert!(stopped_state.output.is_none());
 
     let stats = read_optional(&stats_path);
     let records: Vec<serde_json::Value> = stats
@@ -436,6 +443,7 @@ fn auto_mode_live_no_adb_recreates_output_only_between_sessions() {
     let initial_state: HostState =
         serde_json::from_slice(&fs::read(&state_file).expect("state file")).unwrap();
     let initial_output = initial_state.output.clone().unwrap();
+    assert_eq!(initial_output, "vt-tablet");
     assert_eq!(initial_state.mode.as_deref(), Some("1920x1200@60"));
 
     // Session 1: tablet reports 1280x800@60/90; target 60 picks 60.
@@ -468,7 +476,7 @@ fn auto_mode_live_no_adb_recreates_output_only_between_sessions() {
     let state_after_first: HostState =
         serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
     let first_recreated_output = state_after_first.output.clone().unwrap();
-    assert_ne!(first_recreated_output, initial_output);
+    assert_eq!(first_recreated_output, initial_output);
     assert_eq!(state_after_first.mode.as_deref(), Some("1280x800@60"));
     drop(stream1);
     assert!(
@@ -510,7 +518,7 @@ fn auto_mode_live_no_adb_recreates_output_only_between_sessions() {
     let state_after_second: HostState =
         serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
     let final_output = state_after_second.output.clone().unwrap();
-    assert_ne!(final_output, first_recreated_output);
+    assert_eq!(final_output, first_recreated_output);
     drop(stream2);
 
     let log = read_optional(&log_path);
@@ -580,12 +588,163 @@ fn auto_mode_live_no_adb_recreates_output_only_between_sessions() {
     assert!(!hypr_log.contains("DP-2"));
 
     stop_with_sigint(&mut child, &log_path);
-    assert!(!state::state_path(&runtime).exists(), "state left behind");
+    let stopped_state = state::read_state(&runtime).unwrap().unwrap();
+    assert!(stopped_state.stopped, "stopped state should be saved");
+    assert_eq!(stopped_state.output.as_deref(), Some("vt-tablet"));
     assert!(
         !tmp.path.join("created").exists(),
         "fake output was not removed"
     );
     assert!(read_optional(&tmp.path.join("adb.log")).is_empty());
+}
+
+#[test]
+fn scale_flag_configures_output_state_geometry_and_keeps_stream_size() {
+    let tmp = TempDir::new("scale");
+    let hyprctl = mode_tracking_fake_hyprctl(&tmp.path);
+    let adb = fake_adb(&tmp.path);
+    let runtime = tmp.path.join("runtime");
+    let log_path = tmp.path.join("host.log");
+    let runtime_s = runtime.to_string_lossy().to_string();
+    let hypr_s = hyprctl.to_string_lossy().to_string();
+    let adb_s = adb.to_string_lossy().to_string();
+    let actions_path = tmp.path.join("actions.jsonl");
+    let actions_s = actions_path.to_string_lossy().to_string();
+
+    // Invalid scales are rejected before any Hyprland/state side effects.
+    for bad in ["0.5", "3.5", "0", "-1", "NaN", "inf"] {
+        let scale_arg = format!("--scale={bad}");
+        let result = Command::new(BIN)
+            .args([
+                "--runtime-dir",
+                runtime_s.as_str(),
+                "--hyprctl",
+                hypr_s.as_str(),
+                "--adb",
+                adb_s.as_str(),
+                "start",
+                "--source",
+                "hyprland",
+                "--no-adb",
+                scale_arg.as_str(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "--scale {bad} should fail");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("scale"), "stderr: {stderr}");
+    }
+    assert!(
+        !runtime.exists(),
+        "invalid scale must not create state/lock"
+    );
+    assert!(
+        read_optional(&tmp.path.join("hypr.log")).is_empty(),
+        "invalid scale must not invoke hyprctl"
+    );
+
+    let child_args: Vec<String> = [
+        "--runtime-dir",
+        runtime_s.as_str(),
+        "--hyprctl",
+        hypr_s.as_str(),
+        "--adb",
+        adb_s.as_str(),
+        "start",
+        "--source",
+        "hyprland",
+        "--no-adb",
+        "--port",
+        "0",
+        "--scale",
+        "1.5",
+        "--input-sink",
+        "fake",
+        "--input-log",
+        actions_s.as_str(),
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let mut child = spawn_host(&child_args, &log_path);
+    let (token, port, _) = wait_ready(&log_path, &mut child);
+    let state: HostState = serde_json::from_slice(&fs::read(state::state_path(&runtime)).unwrap())
+        .expect("valid state json");
+    assert_eq!(state.scale, 1.5);
+    assert_eq!(state.position, "auto");
+    assert_eq!(state.mode.as_deref(), Some("1920x1200@60"));
+    let output = state.output.clone().unwrap();
+    assert_eq!(output, "vt-tablet");
+    let hypr_log = read_optional(&tmp.path.join("hypr.log"));
+    assert!(
+        hypr_log.contains("scale = 1.5"),
+        "hl.monitor must include requested scale:\n{hypr_log}"
+    );
+    let startup_log = read_optional(&log_path);
+    assert!(
+        startup_log.contains("scale=1.5"),
+        "startup log should include real scale:\n{startup_log}"
+    );
+
+    let mut stream = connect(port);
+    send(
+        &mut stream,
+        &encode_client_line(&ClientMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            token: token.clone(),
+            device: device(1920, 1200, &[60.0, 90.0], 60.0),
+            codecs: vec!["h264".to_string()],
+            input: Some(InputRequest {
+                version: 1,
+                touch: true,
+                pen: true,
+                max_contacts: 4,
+            }),
+        })
+        .unwrap(),
+    );
+    let _ = assert_stream_start(read_json(&mut stream), 1920, 1200, 60);
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let log = read_optional(&log_path);
+            log.contains("input: geometry mismatch output=")
+                && log.contains("logical=1280x800")
+                && log.contains("stream=1920x1200")
+                && log.contains("input: pen mapping=output rect=0,0,1280,800")
+        }),
+        "scale geometry log missing:\n{}",
+        read_optional(&log_path)
+    );
+    drop(stream);
+    let log = read_optional(&log_path);
+    assert!(
+        log.contains(&format!(
+            "output configured: {output} mode=1920x1200@60 scale=1.5"
+        )),
+        "output configured marker missing:\n{log}"
+    );
+    assert!(
+        log.contains("stream_start: session=") && log.contains("source=hyprland/"),
+        "stream_start missing:\n{log}"
+    );
+    assert!(
+        !log.contains("scale=1 "),
+        "hardcoded scale=1 remains in log:\n{log}"
+    );
+
+    stop_with_sigint(&mut child, &log_path);
+    let status = Command::new(BIN)
+        .args(["--runtime-dir", runtime_s.as_str(), "status"])
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(3));
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(status_out.contains("status: stopped"), "{status_out}");
+    assert!(status_out.contains("output=vt-tablet"), "{status_out}");
+    assert!(status_out.contains("scale=1.5"), "{status_out}");
+    let saved = state::read_state(&runtime).unwrap().unwrap();
+    assert!(saved.stopped);
+    assert_eq!(saved.scale, 1.5);
 }
 
 #[test]
@@ -1127,6 +1286,134 @@ fn adb_unplug_replug_restores_exact_tunnel_and_relaunches_app() {
         reverse_after_stop.contains("tcp:27100 tcp:27100"),
         "protected mapping removed:\n{reverse_after_stop}"
     );
+}
+
+#[test]
+fn start_launch_passes_show_stats_flag_default_false_and_true() {
+    for (flag, expected) in [(None, "false"), (Some("--show-stats"), "true")] {
+        let tmp = TempDir::new("show-stats");
+        let hyprctl = mode_tracking_fake_hyprctl(&tmp.path);
+        let adb = fake_adb_stateful(&tmp.path);
+        let runtime = tmp.path.join("runtime");
+        let log_path = tmp.path.join("host.log");
+        fs::write(tmp.path.join("device_present"), "").unwrap();
+        let mut args = vec![
+            "--runtime-dir".to_string(),
+            runtime.to_string_lossy().to_string(),
+            "--hyprctl".to_string(),
+            hyprctl.to_string_lossy().to_string(),
+            "--adb".to_string(),
+            adb.to_string_lossy().to_string(),
+            "start".to_string(),
+            "--source".to_string(),
+            "test-pattern".to_string(),
+            "--device".to_string(),
+            "SERIAL".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+        ];
+        if let Some(flag) = flag {
+            args.push(flag.to_string());
+        }
+        let mut child = spawn_host(&args, &log_path);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                read_optional(&log_path).contains("launched:")
+            }),
+            "host did not launch; log:\n{}",
+            read_optional(&log_path)
+        );
+        let adb_log = read_optional(&tmp.path.join("adb.log"));
+        assert!(
+            adb_log.contains(&format!("--ez show_stats {expected}")),
+            "expected show_stats {expected} in adb log:\n{adb_log}"
+        );
+        let other = if expected == "true" { "false" } else { "true" };
+        assert!(
+            !adb_log.contains(&format!("--ez show_stats {other}")),
+            "unexpected show_stats {other} in adb log:\n{adb_log}"
+        );
+        stop_with_sigint(&mut child, &log_path);
+    }
+}
+
+#[test]
+fn stop_cli_force_stops_app_and_preserves_unrelated_reverse_mapping() {
+    let tmp = TempDir::new("stop-force-stop");
+    let hyprctl = mode_tracking_fake_hyprctl(&tmp.path);
+    let adb = fake_adb_stateful(&tmp.path);
+    let runtime = tmp.path.join("runtime");
+    let log_path = tmp.path.join("host.log");
+    fs::write(tmp.path.join("device_present"), "").unwrap();
+    fs::write(tmp.path.join("reverse"), "tcp:27100 tcp:27100\n").unwrap();
+    let args = vec![
+        "--runtime-dir".to_string(),
+        runtime.to_string_lossy().to_string(),
+        "--hyprctl".to_string(),
+        hyprctl.to_string_lossy().to_string(),
+        "--adb".to_string(),
+        adb.to_string_lossy().to_string(),
+        "start".to_string(),
+        "--source".to_string(),
+        "test-pattern".to_string(),
+        "--device".to_string(),
+        "SERIAL".to_string(),
+        "--no-launch".to_string(),
+        "--port".to_string(),
+        "0".to_string(),
+    ];
+    let mut child = spawn_host(&args, &log_path);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let log = read_optional(&log_path);
+            parse_port(&log).is_some() && log.contains("launch the tablet app with:")
+        }),
+        "host did not become ready; log:\n{}",
+        read_optional(&log_path)
+    );
+    let log = read_optional(&log_path);
+    let port = parse_port(&log).unwrap();
+    let stop = Command::new(BIN)
+        .args([
+            "--runtime-dir",
+            runtime.to_string_lossy().as_ref(),
+            "--hyprctl",
+            hyprctl.to_string_lossy().as_ref(),
+            "--adb",
+            adb.to_string_lossy().as_ref(),
+            "stop",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stop.status.code(),
+        Some(0),
+        "stop stderr: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let exit = wait_child(&mut child, Duration::from_secs(5));
+    assert_eq!(exit.code(), Some(0));
+
+    let adb_log = read_optional(&tmp.path.join("adb.log"));
+    assert!(
+        adb_log.contains("-s SERIAL shell am force-stop dev.virtualtablet"),
+        "stop must force-stop the app:\n{adb_log}"
+    );
+    assert!(
+        !adb_log.contains("--remove-all"),
+        "stop must never use --remove-all:\n{adb_log}"
+    );
+    let reverse = read_optional(&tmp.path.join("reverse"));
+    assert!(
+        reverse.contains("tcp:27100 tcp:27100"),
+        "unrelated mapping removed:\n{reverse}"
+    );
+    assert!(
+        !reverse.contains(&format!("tcp:{port} tcp:{port}")),
+        "own mapping left behind:\n{reverse}"
+    );
+    let saved = state::read_state(&runtime).unwrap().unwrap();
+    assert!(saved.stopped);
 }
 
 #[test]

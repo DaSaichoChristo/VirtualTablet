@@ -176,7 +176,11 @@ pub struct HostState {
     /// Virtual output owned by this host (`None` for the synthetic test source).
     pub output: Option<String>,
     pub mode: Option<String>,
+    /// Desired/current output scale (also persisted across runs).
     pub scale: f64,
+    /// Saved output position: `"auto"` or `"XxY"` (also persisted across runs).
+    #[serde(default = "default_position")]
+    pub position: String,
     pub port: u16,
     pub serial: Option<String>,
     pub started_at: u64,
@@ -185,9 +189,17 @@ pub struct HostState {
     pub output_created: bool,
     /// Phase flag: true only after `adb reverse` succeeded.
     pub tunnel_added: bool,
+    /// Present after a clean stop: only saved preferences remain, no live
+    /// ownership flags. Never true while a host is running.
+    #[serde(default)]
+    pub stopped: bool,
     /// Current/last session metrics (optional for backward compatibility).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionMetrics>,
+}
+
+fn default_position() -> String {
+    hyprland::DEFAULT_POSITION.to_string()
 }
 
 impl HostState {
@@ -326,12 +338,18 @@ pub fn validate_state_file(state: &HostState) -> Result<()> {
     if state.boot_id.trim().is_empty() {
         bail!("state file has empty boot_id; refusing to touch it");
     }
-    if !state.scale.is_finite() || state.scale <= 0.0 {
-        bail!(
+    hyprland::validate_scale(state.scale).with_context(|| {
+        format!(
             "state file has invalid scale {}; refusing to touch it",
             state.scale
-        );
-    }
+        )
+    })?;
+    hyprland::validate_position(&state.position).with_context(|| {
+        format!(
+            "state file has invalid position `{}`; refusing to touch it",
+            state.position
+        )
+    })?;
     match state.source.as_str() {
         "hyprland" => {
             if state.output.is_none() {
@@ -355,17 +373,14 @@ pub fn validate_state_file(state: &HostState) -> Result<()> {
     if let Some(output) = &state.output {
         hyprland::validate_output_name(output).with_context(|| {
             format!(
-                "state output `{output}` is not a vt-<pid>-<hex> output name; refusing to touch it"
+                "state output `{output}` is not a valid virtual output name; refusing to touch it"
             )
         })?;
-        let name_pid = hyprland::output_name_pid(output)
-            .context("state output name has no parseable pid; refusing to touch it")?;
-        if name_pid != state.pid {
-            bail!(
-                "state output `{output}` belongs to pid {name_pid}, not recorded pid {}; refusing to touch it",
-                state.pid
-            );
-        }
+    }
+    if state.stopped && (state.output_created || state.tunnel_added) {
+        bail!(
+            "state file marks stopped=true while ownership flags remain set; refusing to touch it"
+        );
     }
     if state.output_created && state.output.is_none() {
         bail!("state file marks output_created=true without an output name; refusing to touch it");
@@ -492,13 +507,38 @@ pub fn send_signal(pid: u32, signal: i32) -> io::Result<()> {
     }
 }
 
+/// Read the output's current scale and x/y from Hyprland and store them as the
+/// display preferences in `state`. Returns false if the output is not listed.
+fn capture_output_display(hypr: &Hyprland, output: &str, state: &mut HostState) -> bool {
+    match hypr.find_monitor(output) {
+        Ok(monitor) => {
+            if hyprland::validate_scale(monitor.scale).is_ok() {
+                state.scale = monitor.scale;
+            } else {
+                eprintln!(
+                    "warning: output {output} reports unsupported scale {}; keeping saved scale {}",
+                    monitor.scale,
+                    hyprland::format_scale(state.scale)
+                );
+            }
+            state.position = hyprland::format_position(monitor.x, monitor.y);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Recover a state file left behind by a dead host. The caller must hold the
 /// host lock. Removes only flagged, exactly named resources recorded in state.
 pub fn recover_stale(dir: &Path, hypr: &Hyprland, adb_bin: &str) -> Result<Option<HostState>> {
-    let Some(state) = read_state(dir)? else {
+    let Some(mut state) = read_state(dir)? else {
         return Ok(None);
     };
     validate_state_file(&state)?;
+    if state.stopped {
+        // Cleanly stopped host: only saved display preferences remain.
+        return Ok(None);
+    }
     if pid_process_alive(state.pid) {
         if state_process_matches(&state) {
             eprintln!(
@@ -520,10 +560,12 @@ pub fn recover_stale(dir: &Path, hypr: &Hyprland, adb_bin: &str) -> Result<Optio
         );
     }
     eprintln!(
-        "stale state: pid={} output={} mode={} port={} serial={} started_at={} source={} output_created={} tunnel_added={}",
+        "stale state: pid={} output={} mode={} scale={} position={} port={} serial={} started_at={} source={} output_created={} tunnel_added={}",
         state.pid,
         state.output.as_deref().unwrap_or("none"),
         state.mode.as_deref().unwrap_or("none"),
+        hyprland::format_scale(state.scale),
+        state.position,
         state.port,
         state.serial.as_deref().unwrap_or("none"),
         state.started_at,
@@ -533,12 +575,17 @@ pub fn recover_stale(dir: &Path, hypr: &Hyprland, adb_bin: &str) -> Result<Optio
     );
 
     if state.output_created {
-        if let Some(output) = &state.output {
-            if hypr.output_exists(output).with_context(|| {
+        if let Some(output) = state.output.clone() {
+            if hypr.output_exists(&output).with_context(|| {
                 format!("stale state names output `{output}` but Hyprland is not reachable")
             })? {
+                // Capture the user's current Display-menu scale/position before
+                // removing the output so the next start can restore them.
+                capture_output_display(hypr, &output, &mut state);
+                write_state_atomic(dir, &state)
+                    .context("failed to save output scale/position before stale cleanup")?;
                 eprintln!("stale cleanup: removing output {output}");
-                hypr.remove_output(output)
+                hypr.remove_output(&output)
                     .with_context(|| format!("failed to remove stale output `{output}`"))?;
             } else {
                 eprintln!("stale cleanup: output {output} already absent");
@@ -564,7 +611,19 @@ pub fn recover_stale(dir: &Path, hypr: &Hyprland, adb_bin: &str) -> Result<Optio
         );
     }
 
-    remove_state_file(dir)?;
+    if let Some(serial) = &state.serial {
+        eprintln!("stale cleanup: force-stopping app on {serial}");
+        if let Err(error) = adb::force_stop(adb_bin, serial) {
+            eprintln!("warning: failed to force-stop app on {serial}: {error:#}");
+        }
+    }
+
+    state.stopped = true;
+    state.output_created = false;
+    state.tunnel_added = false;
+    state.serial = None;
+    state.session = None;
+    write_state_atomic(dir, &state).context("failed to persist saved state after cleanup")?;
     eprintln!("stale state cleared");
     Ok(Some(state))
 }
@@ -762,7 +821,15 @@ impl HostLifecycle {
         self.hypr.create_output(name)?;
         eprintln!("output created: {name}");
         self.state.output_created = true;
-        self.write_state()?;
+        if let Err(error) = self.write_state() {
+            // The output exists but state could not confirm ownership; remove
+            // it so stale recovery can never orphan an unflagged output.
+            eprintln!("cleanup: removing output {name} (state write failed)");
+            let _ = self.hypr.remove_output(name);
+            self.state.output_created = false;
+            let _ = self.write_state_quiet();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -774,29 +841,34 @@ impl HostLifecycle {
             .context("configure_output called before create_output")?;
         let mode = hyprland::format_mode(width, height, fps);
         hyprland::validate_mode(&mode)?;
-        // State already carries this mode; flush before configuring.
+        hyprland::validate_scale(self.state.scale)?;
+        hyprland::validate_position(&self.state.position)?;
+        // State already carries this mode/scale/position; flush before configuring.
         self.state.mode = Some(mode.clone());
         self.write_state()?;
-        self.hypr.configure_output(&output, &mode)?;
+        self.hypr
+            .configure_output(&output, &mode, self.state.scale, &self.state.position)?;
         Ok(())
     }
 
     /// Recreate the owned virtual output for a newly negotiated mode. Call only
-    /// between sessions (never while streaming). The host always allocates a
-    /// new owned name (`vt-<pid>-<hex>`); it never reuses the previous name.
+    /// between sessions (never while streaming). The stable owned name is
+    /// reused (never a fresh per-run random name).
     ///
     /// Transaction order:
-    /// 1. remove the exact old owned output (if `output_created=true`) and log
-    ///    `cleanup: removing output <old>`;
-    /// 2. atomically record the new owned name + mode with
-    ///    `output_created=false` before creating it;
+    /// 1. capture the current scale/position and remove the exact owned output
+    ///    (if `output_created=true`), logging `cleanup: removing output <name>`;
+    /// 2. atomically record the owned name + mode with `output_created=false`
+    ///    before creating it;
     /// 3. create, persist `output_created=true`, configure and wait for mode;
-    /// 4. on any create/configure/wait failure remove the exact new output,
-    ///    restore `output_created=false`, and return a clear error. Unrelated
-    ///    outputs are never touched.
+    /// 4. on any create/configure/wait failure remove the exact output, restore
+    ///    `output_created=false`, and return a clear error. Unrelated outputs
+    ///    are never touched.
     pub fn replace_output(&mut self, width: u32, height: u32, fps: u32) -> Result<()> {
         let mode = hyprland::format_mode(width, height, fps);
         hyprland::validate_mode(&mode)?;
+        hyprland::validate_scale(self.state.scale)?;
+        hyprland::validate_position(&self.state.position)?;
         let old = self.state.output.clone();
         let old_mode = self
             .state
@@ -806,6 +878,7 @@ impl HostLifecycle {
 
         if let Some(old_name) = old.as_deref() {
             if self.state.output_created {
+                capture_output_display(&self.hypr, old_name, &mut self.state);
                 eprintln!("cleanup: removing output {old_name}");
                 self.hypr
                     .remove_output(old_name)
@@ -813,11 +886,9 @@ impl HostLifecycle {
             }
         }
 
-        let name = format!(
-            "vt-{}-{}",
-            std::process::id(),
-            crate::protocol::random_hex(4)
-        );
+        let name = old
+            .clone()
+            .context("replace_output requires an owned stable output name")?;
         hyprland::validate_output_name(&name)?;
         self.state.output = Some(name.clone());
         self.state.mode = Some(mode.clone());
@@ -845,8 +916,10 @@ impl HostLifecycle {
         }
 
         let configure_result = (|| -> Result<()> {
+            hyprland::validate_scale(self.state.scale)?;
+            hyprland::validate_position(&self.state.position)?;
             self.hypr
-                .configure_output(&name, &mode)
+                .configure_output(&name, &mode, self.state.scale, &self.state.position)
                 .with_context(|| format!("failed to configure recreated output `{name}`"))?;
             let monitor = self
                 .hypr
@@ -854,7 +927,13 @@ impl HostLifecycle {
                 .with_context(|| {
                     format!("recreated virtual output {name} did not reach mode {mode}")
                 })?;
-            eprintln!("output configured: {} mode={} scale=1", monitor.name, mode);
+            eprintln!(
+                "output configured: {} mode={} scale={} position={}",
+                monitor.name,
+                mode,
+                hyprland::format_scale(self.state.scale),
+                self.state.position
+            );
             Ok(())
         })();
         if let Err(error) = configure_result {
@@ -897,6 +976,7 @@ impl Drop for HostLifecycle {
     fn drop(&mut self) {
         // Drain any pending metrics write before removing/cleaning up state.
         self.metrics_writer.flush();
+        let mut tunnel_cleanup_ok = true;
         if self.state.tunnel_added {
             if let Some(serial) = self.state.serial.clone() {
                 eprintln!(
@@ -908,17 +988,29 @@ impl Drop for HostLifecycle {
                         "warning: failed to remove ADB reverse tcp:{}: {error:#}",
                         self.state.port
                     );
+                    tunnel_cleanup_ok = false;
                 }
             }
         }
+        let mut output_cleanup_ok = true;
         if self.state.output_created {
             if let Some(output) = self.state.output.clone() {
                 if hyprland::validate_output_name(&output).is_ok() {
+                    // Read the user's current scale/position before deleting
+                    // the output and persist it for the next start.
+                    if capture_output_display(&self.hypr, &output, &mut self.state)
+                        && self.state_written
+                    {
+                        if let Err(error) = write_state_atomic(&self.dir, &self.state) {
+                            eprintln!("warning: failed to save output scale/position: {error:#}");
+                        }
+                    }
                     eprintln!("cleanup: removing output {output}");
                     match self.hypr.remove_output(&output) {
                         Ok(()) => {}
                         Err(error) => {
-                            eprintln!("warning: failed to remove output {output}: {error:#}")
+                            eprintln!("warning: failed to remove output {output}: {error:#}");
+                            output_cleanup_ok = false;
                         }
                     }
                 } else {
@@ -926,14 +1018,28 @@ impl Drop for HostLifecycle {
                 }
             }
         }
+        if let Some(serial) = self.state.serial.clone() {
+            eprintln!("cleanup: force-stopping app on {serial}");
+            if let Err(error) = adb::force_stop(&self.adb_bin, &serial) {
+                eprintln!("warning: failed to force-stop app on {serial}: {error:#}");
+            }
+        }
         if self.state_written {
+            if output_cleanup_ok && tunnel_cleanup_ok {
+                self.state.stopped = true;
+                self.state.output_created = false;
+                self.state.tunnel_added = false;
+                self.state.serial = None;
+                self.state.session = None;
+            }
             let path = state_path(&self.dir);
-            eprintln!("cleanup: removing state {}", path.display());
-            if let Err(error) = remove_state_file(&self.dir) {
+            if let Err(error) = write_state_atomic(&self.dir, &self.state) {
                 eprintln!(
-                    "warning: failed to remove state {}: {error:#}",
+                    "warning: failed to save stopped state {}: {error:#}",
                     path.display()
                 );
+            } else {
+                eprintln!("cleanup: saved stopped state {}", path.display());
             }
         }
         eprintln!("cleanup complete");
@@ -967,15 +1073,17 @@ mod tests {
             pid,
             pid_start_ticks: proc_start_ticks(pid).unwrap(),
             boot_id: boot_id().unwrap(),
-            output: Some(format!("vt-{pid}-deadbeef")),
+            output: Some("vt-tablet".to_string()),
             mode: Some("1920x1200@60".to_string()),
             scale: 1.0,
+            position: "auto".to_string(),
             port: 34567,
             serial: Some("SERIAL".to_string()),
             started_at: 1_700_000_000,
             source: "hyprland".to_string(),
             output_created: false,
             tunnel_added: false,
+            stopped: false,
             session: None,
         }
     }
@@ -989,7 +1097,9 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         let mut state = sample_state(&dir);
-        state.output = Some(format!("vt-{}-1a2b3c4d", state.pid));
+        state.output = Some("vt-tablet".to_string());
+        state.scale = 2.0;
+        state.position = "1920x0".to_string();
         write_state_atomic(&dir, &state).unwrap();
         let loaded = read_state(&dir).unwrap().unwrap();
         assert_eq!(loaded, state);
@@ -998,12 +1108,15 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_slice(&fs::read(state_path(&dir)).unwrap()).unwrap();
         assert_eq!(raw["version"], 1);
-        assert_eq!(raw["output"], format!("vt-{}-1a2b3c4d", state.pid));
+        assert_eq!(raw["output"], "vt-tablet");
         assert_eq!(raw["mode"], "1920x1200@60");
+        assert_eq!(raw["scale"], 2.0);
+        assert_eq!(raw["position"], "1920x0");
         assert_eq!(raw["port"], 34567);
         assert_eq!(raw["source"], "hyprland");
         assert_eq!(raw["output_created"], false);
         assert_eq!(raw["tunnel_added"], false);
+        assert_eq!(raw["stopped"], false);
         assert!(raw["pid_start_ticks"].is_u64());
         assert!(raw["boot_id"].is_string());
 
@@ -1021,20 +1134,31 @@ mod tests {
         wrong_version.version = 2;
         assert!(validate_state_file(&wrong_version).is_err());
 
-        let mut mismatched_pid = valid.clone();
-        mismatched_pid.output = Some("vt-999999-deadbeef".to_string());
-        assert!(validate_state_file(&mismatched_pid).is_err());
+        let mut bad_position = valid.clone();
+        bad_position.position = "left".to_string();
+        assert!(validate_state_file(&bad_position).is_err());
+
+        let mut bad_scale = valid.clone();
+        bad_scale.scale = 0.5;
+        assert!(validate_state_file(&bad_scale).is_err());
+
+        let mut stopped_with_flags = valid.clone();
+        stopped_with_flags.stopped = true;
+        stopped_with_flags.output_created = true;
+        assert!(validate_state_file(&stopped_with_flags).is_err());
 
         for bad_output in [
             "DP-2",
             "DP-3",
             "DP-5",
-            "headless-1",
-            "vt-m0",
-            "vt-1234",
-            "vt-1234-ABCDEF12",
-            "vt-1234-1234567",
-            "vt-1234;rm-12345678",
+            "DP-1",
+            "HDMI-A-1",
+            "eDP-1",
+            "",
+            "vt tablet",
+            "vt-tablet;rm",
+            "vt-tablet/evil",
+            "vt-tablet\"x",
         ] {
             let mut foreign = valid.clone();
             foreign.output = Some(bad_output.to_string());
@@ -1074,7 +1198,7 @@ mod tests {
         test_pattern.output_created = false;
         validate_state_file(&test_pattern).unwrap();
 
-        test_pattern.output = Some(format!("vt-{}-deadbeef", test_pattern.pid));
+        test_pattern.output = Some("vt-tablet".to_string());
         assert!(validate_state_file(&test_pattern).is_err());
     }
 
@@ -1098,6 +1222,8 @@ mod tests {
         )
         .expect("old state without session metrics parses");
         assert!(old.session.is_none());
+        assert_eq!(old.position, "auto");
+        assert!(!old.stopped);
 
         let metrics = SessionMetrics {
             timestamp: 1_700_000_001.5,
@@ -1169,7 +1295,14 @@ mod tests {
         let lock = HostLock::acquire(&dir).unwrap();
         assert!(lock_is_held(&dir));
         assert_eq!(lock_owner_pid(&dir), Some(std::process::id()));
-        assert!(HostLock::acquire(&dir).is_err());
+        let error = match HostLock::acquire(&dir) {
+            Ok(_) => panic!("second lock acquisition should fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("already running"),
+            "unexpected lock error: {error:#}"
+        );
         drop(lock);
         assert!(!lock_is_held(&dir));
         let _ = fs::remove_dir_all(&dir);

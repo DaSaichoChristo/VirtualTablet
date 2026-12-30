@@ -11,7 +11,23 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// Default stable name for the host-owned virtual output.
+pub const DEFAULT_OUTPUT_NAME: &str = "vt-tablet";
+/// Prefix kept for the unique temporary output used by `record`.
 pub const OUTPUT_PREFIX: &str = "vt-";
+/// Maximum length of a configurable output name.
+pub const MAX_OUTPUT_NAME_LEN: usize = 64;
+/// Physical outputs that must never be claimed or removed by the host.
+pub const PROTECTED_OUTPUT_NAMES: &[&str] = &["DP-2", "DP-3", "DP-5"];
+/// Common physical connector prefixes (case-insensitive) that are also refused.
+const PHYSICAL_OUTPUT_PREFIXES: &[&str] = &["DP-", "HDMI-A-", "EDP-", "DVI-", "VGA-", "LVDS-"];
+
+/// Default Hyprland position for a newly created virtual output.
+pub const DEFAULT_POSITION: &str = "auto";
+
+/// Allowed range for the Hyprland output scale (`--scale`).
+pub const MIN_SCALE: f64 = 1.0;
+pub const MAX_SCALE: f64 = 3.0;
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Monitor {
@@ -34,45 +50,60 @@ fn default_scale() -> f64 {
     1.0
 }
 
-/// Validate a vt-host-generated output name.
-///
-/// Ownership format is strict: `vt-<pid>-<hex>` where `<pid>` is decimal and
-/// `<hex>` is at least 8 lowercase hexadecimal characters (e.g.
-/// `vt-12345-1a2b3c4d`). Anything else (`DP-2`, `vt-m0`, `vt-12345`, uppercase
-/// hex, extra separators) is refused.
-pub fn validate_output_name(name: &str) -> Result<()> {
-    if name.len() > 64 {
-        bail!("output name `{name}` is too long (max 64 characters)");
-    }
-    let Some(rest) = name.strip_prefix(OUTPUT_PREFIX) else {
-        bail!("output name `{name}` must start with `{OUTPUT_PREFIX}`");
-    };
-    let Some((pid_part, hex_part)) = rest.split_once('-') else {
-        bail!("output name `{name}` must look like vt-<pid>-<hex>");
-    };
-    if pid_part.is_empty() || !pid_part.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("output name `{name}` must contain a decimal pid after `vt-`");
-    }
-    if pid_part.parse::<u32>().is_err() {
-        bail!("output name `{name}` has an out-of-range pid");
-    }
-    if hex_part.len() < 8 {
-        bail!("output name `{name}` must have at least 8 lowercase hex characters after the pid");
-    }
-    if !hex_part
-        .bytes()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+/// True when `name` names a protected physical output (or a connector-shaped
+/// physical output name). Virtual outputs must never masquerade as these.
+pub fn is_protected_output_name(name: &str) -> bool {
+    if PROTECTED_OUTPUT_NAMES
+        .iter()
+        .any(|protected| protected.eq_ignore_ascii_case(name))
     {
-        bail!("output name `{name}` hex suffix must be lowercase [0-9a-f]");
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    PHYSICAL_OUTPUT_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+}
+
+/// Validate a host-owned output name (stable `--name` or temporary record
+/// output). Names must match `^[a-zA-Z0-9_-]+$`, be 1..=64 characters, and must
+/// never collide with a protected physical output (e.g. `DP-2`, `DP-3`, `DP-5`).
+pub fn validate_output_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("output name must not be empty");
+    }
+    if name.len() > MAX_OUTPUT_NAME_LEN {
+        bail!("output name `{name}` is too long (max {MAX_OUTPUT_NAME_LEN} characters)");
+    }
+    if let Some(bad) = name
+        .bytes()
+        .find(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-'))
+    {
+        bail!(
+            "output name `{name}` contains unsupported character `{}` (allowed: letters, digits, _ or -)",
+            bad as char
+        );
+    }
+    if is_protected_output_name(name) {
+        bail!(
+            "output name `{name}` is a protected physical output; choose a virtual output name such as `{DEFAULT_OUTPUT_NAME}`"
+        );
     }
     Ok(())
 }
 
-/// Extract the pid field from a validated generated output name.
+/// Extract the pid field from a legacy generated `vt-<pid>-<hex>` name.
 pub fn output_name_pid(name: &str) -> Option<u32> {
     validate_output_name(name).ok()?;
     let rest = name.strip_prefix(OUTPUT_PREFIX)?;
-    let (pid_part, _) = rest.split_once('-')?;
+    let (pid_part, hex_part) = rest.split_once('-')?;
+    if hex_part.len() < 8
+        || !hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
     pid_part.parse().ok()
 }
 
@@ -134,6 +165,72 @@ pub fn validate_mode(mode: &str) -> Result<()> {
 
 pub fn format_mode(width: u32, height: u32, fps: u32) -> String {
     format!("{width}x{height}@{fps}")
+}
+
+/// Validate a requested Hyprland output scale.
+pub fn validate_scale(scale: f64) -> Result<()> {
+    if !scale.is_finite() || !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
+        bail!(
+            "scale must be a finite number between {MIN_SCALE:.1} and {MAX_SCALE:.1} (got {scale})"
+        );
+    }
+    Ok(())
+}
+
+/// Format a validated scale for logs and Lua. `1.0` prints as `1` (keeping the
+/// existing `scale=1` log contract), while fractional scales keep their decimal
+/// value (e.g. `1.5`, `1.25`).
+pub fn format_scale(scale: f64) -> String {
+    if scale.fract() == 0.0 {
+        format!("{}", scale as i64)
+    } else {
+        format!("{scale}")
+    }
+}
+
+/// Validate a persisted/CLI position: `"auto"` or `"<x>x<y>"` (signed integers).
+pub fn validate_position(position: &str) -> Result<()> {
+    if position == DEFAULT_POSITION {
+        return Ok(());
+    }
+    let Some((x, y)) = position.split_once('x') else {
+        bail!("position `{position}` must be `auto` or `XxY` (e.g. 1920x0 or -1920x0)");
+    };
+    if x.is_empty()
+        || y.is_empty()
+        || !is_signed_decimal(x)
+        || !is_signed_decimal(y)
+        || x.parse::<i32>().is_err()
+        || y.parse::<i32>().is_err()
+    {
+        bail!(
+            "position `{position}` must be `auto` or `XxY` with integer coordinates (e.g. 1920x0)"
+        );
+    }
+    Ok(())
+}
+
+fn is_signed_decimal(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Format monitor coordinates as the persisted `XxY` position string.
+pub fn format_position(x: i32, y: i32) -> String {
+    format!("{x}x{y}")
+}
+
+/// Build the `hl.monitor` Lua snippet used by `hyprctl eval`.
+pub fn monitor_lua(name: &str, mode: &str, scale: f64, position: &str) -> Result<String> {
+    validate_output_name(name)?;
+    validate_mode(mode)?;
+    validate_scale(scale)?;
+    validate_position(position)?;
+    // All values were validated above; no untrusted text reaches the Lua eval.
+    Ok(format!(
+        "hl.monitor({{ output = \"{name}\", mode = \"{mode}\", position = \"{position}\", scale = {} }})",
+        format_scale(scale)
+    ))
 }
 
 pub fn parse_monitors(json: &str) -> Result<Vec<Monitor>> {
@@ -242,13 +339,14 @@ impl Hyprland {
         Ok(())
     }
 
-    pub fn configure_output(&self, name: &str, mode: &str) -> Result<()> {
-        validate_output_name(name)?;
-        validate_mode(mode)?;
-        // Both values were validated above; no untrusted text reaches the Lua eval.
-        let lua = format!(
-            "hl.monitor({{ output = \"{name}\", mode = \"{mode}\", position = \"auto\", scale = 1 }})"
-        );
+    pub fn configure_output(
+        &self,
+        name: &str,
+        mode: &str,
+        scale: f64,
+        position: &str,
+    ) -> Result<()> {
+        let lua = monitor_lua(name, mode, scale, position)?;
         self.run(&["eval", &lua])?;
         Ok(())
     }
@@ -342,45 +440,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_generated_output_names_strictly() {
+    fn validates_stable_output_names_and_rejects_protected_physical_outputs() {
         for name in [
+            "vt-tablet",
             "vt-1234-abcd1234",
             "vt-0-00000000",
-            "vt-4294967295-deadbeef00",
-            "vt-1-0123456789abcdef",
+            "tablet",
+            "My_Tablet-2",
         ] {
             assert!(validate_output_name(name).is_ok(), "{name}");
         }
         for name in [
             "",
-            "vt-",
-            "vt-1234",
-            "vt-1234-",
-            "vt-1234-abc",
-            "vt-1234-ABCDEF12",
-            "vt-1234-12g45678",
-            "vt-a-12345678",
-            "vt--12345678",
-            "vt-1234-12345678-extra",
+            "vt tablet",
+            "vt;tablet",
+            "vt/tablet",
+            "vt\"tablet",
+            "vt-tablet!",
+            "vt-tablet.2",
             "DP-2",
-            "vt-m0-12345678",
-            "vt-12_4-12345678",
-            "vt-12 4-12345678",
-            "vt-12;rm-12345678",
-            "vt-12/4-12345678",
-            "vt-12\"x-12345678",
-            "xvt-1-12345678",
-            "vt-VeryLong-12345678",
+            "DP-3",
+            "DP-5",
+            "dp-2",
+            "DP-1",
+            "eDP-1",
+            "HDMI-A-1",
+            "DVI-D-1",
+            "VGA-1",
         ] {
             assert!(
                 validate_output_name(name).is_err(),
                 "should reject {name:?}"
             );
         }
-        let long = format!("vt-1-{}", "a".repeat(62));
+        let long = "a".repeat(MAX_OUTPUT_NAME_LEN + 1);
         assert!(validate_output_name(&long).is_err());
         assert_eq!(output_name_pid("vt-4242-deadbeef"), Some(4242));
         assert_eq!(output_name_pid("vt-4242"), None);
+        assert_eq!(output_name_pid("vt-tablet"), None);
     }
 
     #[test]
@@ -424,6 +521,75 @@ mod tests {
         assert_eq!(monitors[1].height, 1200);
         assert_eq!(monitors[1].refresh_rate, 60.0);
         assert!(parse_monitors("not json").is_err());
+    }
+
+    #[test]
+    fn validates_scales() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 2.5, 3.0] {
+            assert!(validate_scale(scale).is_ok(), "{scale}");
+        }
+        for scale in [
+            0.0,
+            -1.0,
+            0.999,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            3.0001,
+            10.0,
+        ] {
+            assert!(validate_scale(scale).is_err(), "should reject {scale}");
+        }
+        assert_eq!(format_scale(1.0), "1");
+        assert_eq!(format_scale(1.5), "1.5");
+        assert_eq!(format_scale(1.25), "1.25");
+    }
+
+    #[test]
+    fn monitor_lua_includes_requested_scale_and_position() {
+        let lua = monitor_lua("vt-tablet", "1920x1200@60", 1.5, "auto").unwrap();
+        assert_eq!(
+            lua,
+            "hl.monitor({ output = \"vt-tablet\", mode = \"1920x1200@60\", position = \"auto\", scale = 1.5 })"
+        );
+        let lua_pos = monitor_lua("vt-tablet", "1920x1200@60", 2.0, "1920x-100").unwrap();
+        assert_eq!(
+            lua_pos,
+            "hl.monitor({ output = \"vt-tablet\", mode = \"1920x1200@60\", position = \"1920x-100\", scale = 2 })"
+        );
+        let lua_one = monitor_lua("vt-tablet", "1920x1200@60", 1.0, "auto").unwrap();
+        assert!(lua_one.contains("scale = 1 }"), "{lua_one}");
+        assert!(monitor_lua("vt-tablet", "1920x1200@60", 0.5, "auto").is_err());
+        assert!(monitor_lua("vt-tablet", "1920x1200@60", 4.0, "auto").is_err());
+        assert!(monitor_lua("DP-2", "1920x1200@60", 1.5, "auto").is_err());
+        assert!(monitor_lua("vt-tablet", "1920x1200@60", 1.5, "1920;rm").is_err());
+        assert!(monitor_lua("vt-tablet", "1920x1200@60", 1.5, "auto\" }); evil").is_err());
+    }
+
+    #[test]
+    fn validates_positions() {
+        for position in ["auto", "0x0", "1920x0", "-1920x0", "-1920x-100", "0x1080"] {
+            assert!(validate_position(position).is_ok(), "{position}");
+        }
+        for position in [
+            "",
+            "left",
+            "1920",
+            "1920x",
+            "x0",
+            "1920x0x1",
+            "1920X0",
+            "1920,0",
+            "1920xabc",
+            "1920;rm",
+            "999999999999x0",
+        ] {
+            assert!(
+                validate_position(position).is_err(),
+                "should reject {position:?}"
+            );
+        }
+        assert_eq!(format_position(1920, -100), "1920x-100");
     }
 
     #[test]

@@ -84,6 +84,26 @@ pub struct InputGeometry {
     pub layout: LayoutBounds,
 }
 
+/// Convert a monitor's physical pixel dimensions to Hyprland logical
+/// coordinates (`physical / scale`, floored, at least 1x1). Invalid or
+/// non-positive scales fall back to 1.0.
+pub fn logical_size(width: u32, height: u32, scale: f64) -> Size {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let dimension = |physical: u32| -> u32 {
+        ((physical as f64) / scale)
+            .floor()
+            .clamp(1.0, u32::MAX as f64) as u32
+    };
+    Size {
+        width: dimension(width),
+        height: dimension(height),
+    }
+}
+
 impl InputGeometry {
     pub fn synthetic(width: u32, height: u32) -> Self {
         let output = Rect {
@@ -116,11 +136,15 @@ impl InputGeometry {
                 Some(format!("output `{output_name}` not found in monitors")),
             );
         };
+        // `hyprctl -j monitors` reports physical pixel dimensions plus a
+        // separate `scale`; cursor/pointer coordinates use logical space
+        // (`physical / scale`).
+        let logical = logical_size(monitor.width, monitor.height, monitor.scale);
         let output = Rect {
             x: monitor.x,
             y: monitor.y,
-            width: monitor.width.max(1),
-            height: monitor.height.max(1),
+            width: logical.width,
+            height: logical.height,
         };
         let mut min_x = output.x;
         let mut min_y = output.y;
@@ -130,10 +154,11 @@ impl InputGeometry {
             if m.width == 0 || m.height == 0 {
                 continue;
             }
+            let size = logical_size(m.width, m.height, m.scale);
             min_x = min_x.min(m.x);
             min_y = min_y.min(m.y);
-            max_x = max_x.max(m.x.saturating_add(m.width as i32 - 1));
-            max_y = max_y.max(m.y.saturating_add(m.height as i32 - 1));
+            max_x = max_x.max(m.x.saturating_add(size.width as i32 - 1));
+            max_y = max_y.max(m.y.saturating_add(size.height as i32 - 1));
         }
         let layout = LayoutBounds {
             min_x,
@@ -142,12 +167,9 @@ impl InputGeometry {
             max_y,
         };
         let mismatch =
-            monitor.width != stream_w || monitor.height != stream_h || monitor.transform != 0;
+            logical.width != stream_w || logical.height != stream_h || monitor.transform != 0;
         let pen_size = if mismatch {
-            Size {
-                width: output.width,
-                height: output.height,
-            }
+            logical
         } else {
             Size {
                 width: stream_w,
@@ -156,15 +178,16 @@ impl InputGeometry {
         };
         let detail = mismatch.then(|| {
             format!(
-                "output={} logical={}x{}@({},{}) stream={}x{} transform={}",
+                "output={} logical={}x{}@({},{}) stream={}x{} transform={} scale={}",
                 monitor.name,
-                monitor.width,
-                monitor.height,
+                logical.width,
+                logical.height,
                 monitor.x,
                 monitor.y,
                 stream_w,
                 stream_h,
-                monitor.transform
+                monitor.transform,
+                monitor.scale
             )
         });
         (
@@ -343,6 +366,156 @@ mod tests {
             },
             layout: LayoutBounds::from_rect(output),
         }
+    }
+
+    fn monitor(
+        name: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        scale: f64,
+        transform: u32,
+    ) -> Monitor {
+        Monitor {
+            name: name.to_string(),
+            width,
+            height,
+            refresh_rate: 60.0,
+            x,
+            y,
+            scale,
+            transform,
+        }
+    }
+
+    #[test]
+    fn resolve_for_output_scale_one_matches_stream_without_mismatch() {
+        let monitors = [
+            monitor("DP-2", -1920, 0, 1920, 1080, 1.0, 0),
+            monitor("vt-1-deadbeef", 0, 0, 1920, 1200, 1.0, 0),
+        ];
+        let (geometry, mismatch) =
+            InputGeometry::resolve_for_output(&monitors, "vt-1-deadbeef", 1920, 1200);
+        assert!(mismatch.is_none());
+        assert_eq!(
+            geometry.output,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1200
+            }
+        );
+        assert_eq!(
+            geometry.pen_size,
+            Size {
+                width: 1920,
+                height: 1200
+            }
+        );
+        assert_eq!(
+            geometry.stream,
+            Size {
+                width: 1920,
+                height: 1200
+            }
+        );
+        assert_eq!(map_pointer(geometry.output, 0.5, 0.5), (960, 600));
+        assert_eq!(map_pointer(geometry.output, 1.0, 1.0), (1919, 1199));
+    }
+
+    #[test]
+    fn resolve_for_output_scale_uses_logical_size_for_mapping() {
+        // Hyprland reports physical 1920x1200 with scale=1.5; logical space is
+        // 1280x800, while the captured video stream stays 1920x1200.
+        let monitors = [
+            monitor("DP-2", -1280, 0, 1920, 1080, 1.5, 0),
+            monitor("vt-1-deadbeef", 0, 0, 1920, 1200, 1.5, 0),
+        ];
+        let (geometry, mismatch) =
+            InputGeometry::resolve_for_output(&monitors, "vt-1-deadbeef", 1920, 1200);
+        assert_eq!(
+            geometry.output,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800
+            }
+        );
+        assert_eq!(
+            geometry.pen_size,
+            Size {
+                width: 1280,
+                height: 800
+            }
+        );
+        // The video stream framing is unchanged by display scaling.
+        assert_eq!(
+            geometry.stream,
+            Size {
+                width: 1920,
+                height: 1200
+            }
+        );
+        assert_eq!(map_pointer(geometry.output, 0.5, 0.5), (640, 400));
+        assert_eq!(map_pointer(geometry.output, 1.0, 1.0), (1279, 799));
+        assert_eq!(
+            map_tablet_output_local(geometry.pen_size, 0.5, 0.5),
+            (640, 400)
+        );
+        assert_eq!(
+            map_tablet_output_local(geometry.pen_size, 1.0, 1.0),
+            (1279, 799)
+        );
+        let detail = mismatch.expect("logical size differs from stream size");
+        assert!(detail.contains("logical=1280x800"), "{detail}");
+        assert!(detail.contains("stream=1920x1200"), "{detail}");
+        assert!(detail.contains("scale=1.5"), "{detail}");
+        // Layout bounds use logical sizes for all monitors too.
+        assert_eq!(geometry.layout.min_x, -1280);
+        assert_eq!(geometry.layout.max_x, 1279);
+        assert_eq!(geometry.layout.max_y, 799);
+    }
+
+    #[test]
+    fn logical_size_floors_fractional_scaled_dimensions() {
+        assert_eq!(
+            logical_size(1920, 1200, 1.5),
+            Size {
+                width: 1280,
+                height: 800
+            }
+        );
+        assert_eq!(
+            logical_size(1920, 1200, 1.25),
+            Size {
+                width: 1536,
+                height: 960
+            }
+        );
+        assert_eq!(
+            logical_size(1000, 1000, 1.5),
+            Size {
+                width: 666,
+                height: 666
+            }
+        );
+        assert_eq!(
+            logical_size(1920, 1200, 0.0),
+            Size {
+                width: 1920,
+                height: 1200
+            }
+        );
+        assert_eq!(
+            logical_size(1920, 1200, f64::NAN),
+            Size {
+                width: 1920,
+                height: 1200
+            }
+        );
     }
 
     #[test]
