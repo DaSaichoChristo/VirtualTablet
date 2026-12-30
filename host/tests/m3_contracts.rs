@@ -350,22 +350,6 @@ fn fixed_mode_no_adb_streams_requested_mode_and_writes_stats() {
     );
     assert!(log.contains("stream_start: session="), "log:\n{log}");
     assert!(log.contains("mode: no-adb test-pattern"), "log:\n{log}");
-    let stream_line = log
-        .lines()
-        .find(|line| line.starts_with("stream: "))
-        .unwrap_or_else(|| panic!("missing periodic stream line:\n{log}"));
-    assert!(
-        stream_line.contains("capture_skipped=0"),
-        "periodic stream line must include capture_skipped: {stream_line}"
-    );
-    let summary_line = log
-        .lines()
-        .find(|line| line.starts_with("stream summary: "))
-        .unwrap_or_else(|| panic!("missing stream summary line:\n{log}"));
-    assert!(
-        summary_line.contains("capture_skipped=0"),
-        "stream summary must include capture_skipped: {summary_line}"
-    );
     assert!(read_optional(&tmp.path.join("hypr.log")).is_empty());
     assert!(read_optional(&tmp.path.join("adb.log")).is_empty());
     let stopped_state = state::read_state(&runtime).unwrap().unwrap();
@@ -395,7 +379,6 @@ fn fixed_mode_no_adb_streams_requested_mode_and_writes_stats() {
         for field in [
             "capture_fps",
             "capture_drops",
-            "capture_skipped",
             "send_fps",
             "send_mbps",
             "capture_to_send_avg_ms",

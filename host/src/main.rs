@@ -389,18 +389,6 @@ struct StartArgs {
     /// Enable extra per-frame/per-NAL tracing on stderr (logs stay concise by default)
     #[arg(long)]
     verbose: bool,
-
-    /// Skip captured frames identical to the last published frame (default true).
-    /// Pass --skip-unchanged=false to publish every captured frame.
-    #[arg(
-        long,
-        default_value_t = true,
-        action = clap::ArgAction::Set,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        require_equals = true
-    )]
-    skip_unchanged: bool,
 }
 
 #[derive(Debug, Args)]
@@ -910,26 +898,21 @@ fn run_record_live(hypr: &Hyprland, args: RecordArgs, cursor_enabled: bool) -> R
     let capture_stop = Arc::new(AtomicBool::new(false));
     let sink = Arc::new(LatestFrame::new());
     let stats = Arc::new(CaptureStats::default());
-    let mut capture = match capture::spawn_capture(
-        target,
-        sink.clone(),
-        capture_stop.clone(),
-        stats.clone(),
-        false,
-    ) {
-        Ok(handle) => handle,
-        Err(error) => {
-            let _ = child.kill();
-            let status = child.wait().ok();
-            eprintln!(
-                "encoder: stopped pid={encoder_pid} status={}",
-                status
-                    .map(|status| status.to_string())
-                    .unwrap_or_else(|| "error".to_string())
-            );
-            return Err(error).context("failed to start live capture");
-        }
-    };
+    let mut capture =
+        match capture::spawn_capture(target, sink.clone(), capture_stop.clone(), stats.clone()) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = child.kill();
+                let status = child.wait().ok();
+                eprintln!(
+                    "encoder: stopped pid={encoder_pid} status={}",
+                    status
+                        .map(|status| status.to_string())
+                        .unwrap_or_else(|| "error".to_string())
+                );
+                return Err(error).context("failed to start live capture");
+            }
+        };
     let capture_status = capture.status();
     let stop = signals::stop_flag();
     let deadline = Instant::now() + Duration::from_secs(args.seconds as u64);
@@ -1666,7 +1649,6 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         stats_interval: Duration::from_secs(args.stats_interval as u64),
         stats_file: args.stats_file.clone(),
         verbose: args.verbose,
-        skip_unchanged: args.skip_unchanged,
         input: input_host.clone(),
     };
 
@@ -2200,42 +2182,6 @@ mod tests {
         .unwrap();
         match shown.command {
             Command::Start(args) => assert!(args.show_stats),
-            other => panic!("unexpected command {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_skip_unchanged_flag_and_defaults_to_true() {
-        let default_start =
-            Cli::try_parse_from(["vt-host", "start", "--source", "test-pattern"]).unwrap();
-        match default_start.command {
-            Command::Start(args) => assert!(args.skip_unchanged),
-            other => panic!("unexpected command {other:?}"),
-        }
-
-        let disabled = Cli::try_parse_from([
-            "vt-host",
-            "start",
-            "--source",
-            "test-pattern",
-            "--skip-unchanged=false",
-        ])
-        .unwrap();
-        match disabled.command {
-            Command::Start(args) => assert!(!args.skip_unchanged),
-            other => panic!("unexpected command {other:?}"),
-        }
-
-        let explicit = Cli::try_parse_from([
-            "vt-host",
-            "start",
-            "--source",
-            "test-pattern",
-            "--skip-unchanged",
-        ])
-        .unwrap();
-        match explicit.command {
-            Command::Start(args) => assert!(args.skip_unchanged),
             other => panic!("unexpected command {other:?}"),
         }
     }

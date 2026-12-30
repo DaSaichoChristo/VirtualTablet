@@ -45,7 +45,6 @@ fn test_config(once: bool) -> ServerConfig {
         stats_interval: Duration::from_secs(5),
         stats_file: None,
         verbose: false,
-        skip_unchanged: true,
         input: Arc::new(InputHost::disabled()),
     }
 }
@@ -417,7 +416,6 @@ fn stats_file_writes_interval_and_final_summary_json_lines() {
         for field in [
             "capture_fps",
             "capture_drops",
-            "capture_skipped",
             "send_fps",
             "send_mbps",
             "capture_to_send_avg_ms",
@@ -438,5 +436,4 @@ fn stats_file_writes_interval_and_final_summary_json_lines() {
         .any(|record| record["type"] == "interval"));
     assert!(summary["frames_sent"].as_u64().unwrap() >= 1);
     assert!(summary["duration_s"].as_f64().unwrap() > 0.0);
-    assert_eq!(summary["capture_skipped"], 0);
 }
