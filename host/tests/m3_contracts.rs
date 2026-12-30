@@ -698,6 +698,7 @@ fn scale_flag_configures_output_state_geometry_and_keeps_stream_size() {
                 version: 1,
                 touch: true,
                 pen: true,
+                keyboard: false,
                 max_contacts: 4,
             }),
         })
