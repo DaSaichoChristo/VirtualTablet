@@ -1,0 +1,17 @@
+/target/
+/android/.gradle/
+/android/local.properties
+/android/*.db
+/android/build/
+/android/app/build/
+/spike/android-decoder/.gradle/
+/spike/android-decoder/build/
+/spike/android-decoder/app/build/
+*.h264
+*.apk
+*.log
+/dist/
+/.kotlin/
+/android/.kotlin/
+/.idea/
+*.iml
