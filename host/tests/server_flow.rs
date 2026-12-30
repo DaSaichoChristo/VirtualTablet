@@ -12,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 use vt_host::annexb::nal_type;
 use vt_host::encoder::{EncodeConfig, EncoderKind, InputMode};
+use vt_host::input::InputHost;
 use vt_host::protocol::{
     decode_client_line, decode_media_header, encode_client_line, ClientMessage, ColorInfo,
     DeviceInfo, HostMessage, MediaHeader, FLAG_KEYFRAME, MSG_FRAME, MSG_JSON, MSG_PPS, MSG_SPS,
@@ -44,6 +45,7 @@ fn test_config(once: bool) -> ServerConfig {
         stats_interval: Duration::from_secs(5),
         stats_file: None,
         verbose: false,
+        input: Arc::new(InputHost::disabled()),
     }
 }
 
@@ -65,6 +67,7 @@ fn hello(protocol: u32, token: &str) -> String {
             preferred_refresh_rate: 60.0,
         },
         codecs: vec!["h264".to_string()],
+        input: None,
     })
     .unwrap()
 }

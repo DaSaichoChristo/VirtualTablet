@@ -597,6 +597,11 @@ impl HostLifecycle {
         }
     }
 
+    /// Read-only Hyprland handle used to resolve output input geometry.
+    pub fn hypr(&self) -> &Hyprland {
+        &self.hypr
+    }
+
     /// Persist state atomically before a side effect and log the state path.
     pub fn write_state(&mut self) -> Result<()> {
         write_state_atomic(&self.dir, &self.state)?;

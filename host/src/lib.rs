@@ -3,6 +3,7 @@ pub mod annexb;
 pub mod capture;
 pub mod encoder;
 pub mod hyprland;
+pub mod input;
 pub mod mode;
 pub mod protocol;
 pub mod server;
