@@ -59,6 +59,8 @@ pub struct ServerConfig {
     pub stats_file: Option<PathBuf>,
     /// Emit per-frame/per-NAL tracing in addition to concise default logs.
     pub verbose: bool,
+    /// Skip publishing captured frames whose content is unchanged.
+    pub skip_unchanged: bool,
     /// Host-run-scoped input backends/capabilities (disabled or fake for tests).
     pub input: Arc<InputHost>,
 }
@@ -206,6 +208,7 @@ struct StatsLine<'a> {
     session_id: &'a str,
     capture_fps: f64,
     capture_drops: u64,
+    capture_skipped: u64,
     send_fps: f64,
     send_mbps: f64,
     capture_to_send_avg_ms: f64,
@@ -251,6 +254,7 @@ impl StatsWriter {
         height: u32,
         fps: u32,
         source: &str,
+        capture_skipped: u64,
         summary: Option<(u64, u64, f64, u64)>,
     ) -> Result<()> {
         let line = StatsLine {
@@ -259,6 +263,7 @@ impl StatsWriter {
             session_id: &metrics.session_id,
             capture_fps: metrics.capture_fps,
             capture_drops: metrics.capture_drops,
+            capture_skipped,
             send_fps: metrics.send_fps,
             send_mbps: metrics.send_mbps,
             capture_to_send_avg_ms: metrics.capture_to_send_avg_ms,
@@ -1288,6 +1293,7 @@ fn stream_frames<C: SessionController>(
             frame_sink.clone(),
             capture_stop.clone(),
             stats.clone(),
+            config.skip_unchanged,
         )
         .context("failed to start live capture")?;
         capture_status = Some(handle.status());
@@ -1669,27 +1675,35 @@ fn stream_frames<C: SessionController>(
                 let interval_bytes = bytes_sent - last_rate_bytes;
                 let send_fps = interval_frames as f64 / elapsed_s;
                 let send_mbps = interval_bytes as f64 * 8.0 / elapsed_s / 1_000_000.0;
-                let (capture_fps, capture_drops, capture_drops_interval, lat_avg, lat_max) =
-                    if let (Some(stats), Some(frame_sink)) = (&capture_stats, &sink) {
-                        let captured = stats.frames.load(Ordering::Relaxed);
-                        let dropped = frame_sink.dropped();
-                        let cap_interval = captured.saturating_sub(last_capture_frames);
-                        let drop_interval = dropped.saturating_sub(last_capture_dropped);
-                        last_capture_frames = captured;
-                        last_capture_dropped = dropped;
-                        (
-                            cap_interval as f64 / elapsed_s,
-                            dropped,
-                            drop_interval,
-                            latency.avg_ms(),
-                            latency.max_ms(),
-                        )
-                    } else {
-                        (0.0, 0, 0, 0.0, 0.0)
-                    };
+                let (
+                    capture_fps,
+                    capture_drops,
+                    capture_drops_interval,
+                    capture_skipped,
+                    lat_avg,
+                    lat_max,
+                ) = if let (Some(stats), Some(frame_sink)) = (&capture_stats, &sink) {
+                    let captured = stats.frames.load(Ordering::Relaxed);
+                    let skipped = stats.skipped.load(Ordering::Relaxed);
+                    let dropped = frame_sink.dropped();
+                    let cap_interval = captured.saturating_sub(last_capture_frames);
+                    let drop_interval = dropped.saturating_sub(last_capture_dropped);
+                    last_capture_frames = captured;
+                    last_capture_dropped = dropped;
+                    (
+                        cap_interval as f64 / elapsed_s,
+                        dropped,
+                        drop_interval,
+                        skipped,
+                        latency.avg_ms(),
+                        latency.max_ms(),
+                    )
+                } else {
+                    (0.0, 0, 0, 0, 0.0, 0.0)
+                };
                 let stage_fields = stage_latency.log_fields();
                 eprintln!(
-                    "stream: {:.1} fps, {:.2} Mbps, {} frames total, {} keyframe request(s), send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_drops_interval={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={} au_queue_dropped={}",
+                    "stream: {:.1} fps, {:.2} Mbps, {} frames total, {} keyframe request(s), send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_drops_interval={} capture_skipped={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={} au_queue_dropped={}",
                     send_fps,
                     send_mbps,
                     frames_sent,
@@ -1699,6 +1713,7 @@ fn stream_frames<C: SessionController>(
                     capture_fps,
                     capture_drops,
                     capture_drops_interval,
+                    capture_skipped,
                     lat_avg,
                     lat_max,
                     stage_fields,
@@ -1740,6 +1755,7 @@ fn stream_frames<C: SessionController>(
                         encode.height,
                         fps,
                         &source_label,
+                        capture_skipped,
                         None,
                     ) {
                         eprintln!("stats: failed to write stats file: {error:#}");
@@ -1760,19 +1776,20 @@ fn stream_frames<C: SessionController>(
             let elapsed_safe = elapsed.max(1e-9);
             let send_fps = frames_sent as f64 / elapsed_safe;
             let send_mbps = bytes_sent as f64 * 8.0 / elapsed_safe / 1_000_000.0;
-            let (capture_fps, capture_drops) =
+            let (capture_fps, capture_drops, capture_skipped) =
                 if let (Some(stats), Some(frame_sink)) = (&capture_stats, &sink) {
                     let capture_elapsed = session_started_at.elapsed().as_secs_f64().max(1e-9);
                     (
                         stats.frames.load(Ordering::Relaxed) as f64 / capture_elapsed,
                         frame_sink.dropped(),
+                        stats.skipped.load(Ordering::Relaxed),
                     )
                 } else {
-                    (0.0, 0)
+                    (0.0, 0, 0)
                 };
             let stage_fields = total_stage_latency.log_fields();
             eprintln!(
-                "stream summary: {} frames, {:.2} MB sent, {:.1} s, {:.1} fps average, send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={} au_queue_dropped={}",
+                "stream summary: {} frames, {:.2} MB sent, {:.1} s, {:.1} fps average, send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_skipped={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={} au_queue_dropped={}",
                 frames_sent,
                 bytes_sent as f64 / 1_000_000.0,
                 elapsed,
@@ -1781,6 +1798,7 @@ fn stream_frames<C: SessionController>(
                 send_mbps,
                 capture_fps,
                 capture_drops,
+                capture_skipped,
                 total_latency.avg_ms(),
                 total_latency.max_ms(),
                 stage_fields,
@@ -1806,6 +1824,7 @@ fn stream_frames<C: SessionController>(
                     encode.height,
                     fps,
                     &source_label,
+                    capture_skipped,
                     Some((frames_sent, bytes_sent, elapsed, keyframe_requests)),
                 ) {
                     eprintln!("stats: failed to write stats file: {error:#}");
@@ -1824,6 +1843,10 @@ fn stream_frames<C: SessionController>(
                 capture_to_send_max_ms: 0.0,
                 frames_received_tablet: None,
             };
+            let capture_skipped = capture_stats
+                .as_ref()
+                .map(|stats| stats.skipped.load(Ordering::Relaxed))
+                .unwrap_or(0);
             if let Some(writer) = stats_writer {
                 if let Err(error) = writer.write(
                     &final_metrics,
@@ -1832,6 +1855,7 @@ fn stream_frames<C: SessionController>(
                     encode.height,
                     fps,
                     &source_label,
+                    capture_skipped,
                     Some((frames_sent, bytes_sent, 0.0, keyframe_requests)),
                 ) {
                     eprintln!("stats: failed to write stats file: {error:#}");

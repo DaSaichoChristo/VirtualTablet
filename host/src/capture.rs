@@ -3,6 +3,18 @@
 //! The capture loop copies each ready frame into a reusable owned buffer and
 //! publishes it to a bounded latest-frame slot; if the consumer is behind, the
 //! older pending frame is dropped instead of queueing latency.
+//!
+//! Change detection (`--skip-unchanged`, default on) skips publishing frames
+//! whose bytes are identical to the last published frame, so a static desktop
+//! stops feeding the encoder/tablet at 60 fps without adding latency while
+//! content is moving. We deliberately use byte comparison (memcmp) here rather
+//! than wlr-screencopy v2's `copy_with_damage` + `damage` event (which
+//! `wayland-protocols-wlr` does expose): the protocol makes `copy_with_damage`
+//! wait for damage and emit no `ready` at all on a static output, so skipping
+//! would require timing out and destroying pending frames (risking missing a
+//! damage event at the timeout boundary), and damage can omit cursor-only
+//! changes when the cursor is overlaid. Comparing the captured bytes handles
+//! every pixel/cursor change deterministically across compositor versions.
 
 use anyhow::{bail, Context, Result};
 use std::ffi::CString;
@@ -53,7 +65,69 @@ pub struct CapturedFrame {
 
 #[derive(Default)]
 pub struct CaptureStats {
+    /// Frames published to `LatestFrame` (encoded/sent).
     pub frames: AtomicU64,
+    /// Unchanged frames skipped instead of publishing.
+    pub skipped: AtomicU64,
+}
+
+/// Retains the last published frame's bytes and compares each new frame
+/// against it. The first frame is always changed (no reference yet).
+#[derive(Default)]
+pub struct ChangeDetector {
+    last: Option<Vec<u8>>,
+}
+
+impl ChangeDetector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns true when `frame` differs from the last accepted frame (or there
+    /// is no reference yet), recording `frame` as the new reference.
+    pub fn is_changed(&mut self, frame: &[u8]) -> bool {
+        match &self.last {
+            Some(last) if last.as_slice() == frame => false,
+            _ => {
+                self.last = Some(frame.to_vec());
+                true
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+/// Frame admission gate for the capture loop: applies change detection when
+/// `skip_unchanged` is enabled and updates the `capture_skipped` counter.
+pub struct FrameGate {
+    skip_unchanged: bool,
+    detector: ChangeDetector,
+}
+
+impl FrameGate {
+    pub fn new(skip_unchanged: bool) -> Self {
+        Self {
+            skip_unchanged,
+            detector: ChangeDetector::new(),
+        }
+    }
+
+    /// Returns true if the frame should be published. Unchanged frames are
+    /// counted in `stats.skipped` and return false.
+    pub fn admit(&mut self, frame: &[u8], stats: &CaptureStats) -> bool {
+        if !self.skip_unchanged {
+            return true;
+        }
+        if self.detector.is_changed(frame) {
+            true
+        } else {
+            stats.skipped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
 }
 
 /// Bounded single-frame slot shared between the capture thread and the encoder
@@ -159,6 +233,35 @@ impl LatestFrame {
             slot = guard;
         }
     }
+}
+
+/// Publish `raw` to the bounded frame slot only when the change gate admits
+/// it. This is the single capture-loop admission point shared by live
+/// wlr-screencopy and the device-free skip tests.
+pub fn publish_captured(
+    gate: &mut FrameGate,
+    sink: &LatestFrame,
+    stats: &CaptureStats,
+    raw: &[u8],
+    epoch: Instant,
+) -> bool {
+    if !gate.admit(raw, stats) {
+        return false;
+    }
+    let mut data = sink.take_buffer();
+    data.clear();
+    data.extend_from_slice(raw);
+    let captured_at = Instant::now();
+    let pts_us = epoch.elapsed().as_micros() as u64;
+    sink.publish(CapturedFrame {
+        data,
+        stamp: FrameStamp {
+            captured_at,
+            pts_us,
+        },
+    });
+    stats.frames.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// Shared capture error, readable by the server thread.
@@ -424,6 +527,7 @@ struct CaptureSession {
     output: wl_output::WlOutput,
     target: CaptureTarget,
     shm_buffer: Option<ShmBuffer>,
+    gate: FrameGate,
     epoch: Instant,
 }
 
@@ -470,7 +574,7 @@ fn pump_wayland(
 }
 
 impl CaptureSession {
-    fn connect(target: CaptureTarget, stop: &AtomicBool) -> Result<Self> {
+    fn connect(target: CaptureTarget, stop: &AtomicBool, skip_unchanged: bool) -> Result<Self> {
         let conn = Connection::connect_to_env()
             .context("failed to connect to the Wayland display (is WAYLAND_DISPLAY set?)")?;
         let (globals, queue) = registry_queue_init::<WaylandState>(&conn)
@@ -535,6 +639,7 @@ impl CaptureSession {
             output,
             target,
             shm_buffer: None,
+            gate: FrameGate::new(skip_unchanged),
             epoch: Instant::now(),
         })
     }
@@ -655,19 +760,7 @@ impl CaptureSession {
         }
         frame.destroy();
 
-        let mut data = sink.take_buffer();
-        data.clear();
-        data.extend_from_slice(shm_buffer.bytes());
-        let captured_at = Instant::now();
-        let pts_us = self.epoch.elapsed().as_micros() as u64;
-        sink.publish(CapturedFrame {
-            data,
-            stamp: FrameStamp {
-                captured_at,
-                pts_us,
-            },
-        });
-        stats.frames.fetch_add(1, Ordering::Relaxed);
+        publish_captured(&mut self.gate, sink, stats, shm_buffer.bytes(), self.epoch);
         Ok(())
     }
 }
@@ -709,10 +802,11 @@ impl CaptureSession {
             }
         }
         eprintln!(
-            "capture: stopped pid={} tid={} frames={} status={}",
+            "capture: stopped pid={} tid={} frames={} skipped={} status={}",
             std::process::id(),
             tid,
             stats.frames.load(Ordering::Relaxed),
+            stats.skipped.load(Ordering::Relaxed),
             if ok { "ok" } else { "error" }
         );
         sink.close();
@@ -733,7 +827,7 @@ pub fn capture_frames_to_dir(
     }
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create output directory {}", out_dir.display()))?;
-    let mut session = CaptureSession::connect(target.clone(), stop)?;
+    let mut session = CaptureSession::connect(target.clone(), stop, false)?;
     let sink = LatestFrame::new();
     let stats = CaptureStats::default();
     let mut paths = Vec::with_capacity(frames as usize);
@@ -792,8 +886,9 @@ pub fn spawn_capture(
     sink: Arc<LatestFrame>,
     stop: Arc<AtomicBool>,
     stats: Arc<CaptureStats>,
+    skip_unchanged: bool,
 ) -> Result<CaptureHandle> {
-    let session = CaptureSession::connect(target, &stop)?;
+    let session = CaptureSession::connect(target, &stop, skip_unchanged)?;
     let status = CaptureStatus::default();
     let thread_status = status.clone();
     let thread_sink = sink;
@@ -849,6 +944,60 @@ mod tests {
             stamp,
         });
         assert_eq!(sink.dropped(), 2);
+    }
+
+    #[test]
+    fn change_detector_accepts_first_changed_and_skips_identical_frames() {
+        let mut detector = ChangeDetector::new();
+        assert!(detector.is_changed(b"first"));
+        assert!(!detector.is_changed(b"first"));
+        assert!(detector.is_changed(b"second"));
+        assert!(!detector.is_changed(b"second"));
+        assert!(detector.is_changed(b"first"));
+        detector.reset();
+        assert!(detector.is_changed(b"first"), "reset clears the reference");
+    }
+
+    #[test]
+    fn frame_gate_skips_unchanged_and_supports_disabling() {
+        let stats = CaptureStats::default();
+        let mut gate = FrameGate::new(true);
+        assert!(gate.admit(b"aaa", &stats));
+        assert!(!gate.admit(b"aaa", &stats));
+        assert!(gate.admit(b"aab", &stats));
+        assert_eq!(stats.frames.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.skipped.load(Ordering::Relaxed), 1);
+
+        let disabled_stats = CaptureStats::default();
+        let mut disabled = FrameGate::new(false);
+        assert!(disabled.admit(b"same", &disabled_stats));
+        assert!(disabled.admit(b"same", &disabled_stats));
+        assert_eq!(disabled_stats.frames.load(Ordering::Relaxed), 0);
+        assert_eq!(disabled_stats.skipped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn publish_captured_skips_unchanged_and_publishes_changes() {
+        let sink = LatestFrame::new();
+        let stats = CaptureStats::default();
+        let mut gate = FrameGate::new(true);
+        let stop = AtomicBool::new(false);
+        let epoch = Instant::now();
+
+        assert!(publish_captured(&mut gate, &sink, &stats, b"static", epoch));
+        assert!(!publish_captured(
+            &mut gate, &sink, &stats, b"static", epoch
+        ));
+        let first = sink.take(&stop).expect("first frame was published");
+        assert_eq!(first.data, b"static");
+        assert_eq!(stats.frames.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.skipped.load(Ordering::Relaxed), 1);
+
+        assert!(publish_captured(&mut gate, &sink, &stats, b"moved!", epoch));
+        let second = sink.take(&stop).expect("changed frame was published");
+        assert_eq!(second.data, b"moved!");
+        assert_eq!(stats.frames.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.skipped.load(Ordering::Relaxed), 1);
     }
 
     #[test]
