@@ -5,7 +5,7 @@
 //! Host -> client: 16-byte little-endian binary frames containing JSON control
 //! messages or H.264 NAL units / access units.
 
-pub use crate::input::protocol::{InputGrant, InputMessage, InputRequest};
+pub use crate::input::protocol::{InputGrant, InputMessage, InputRequest, KeyMessage, KeyPhase};
 use anyhow::{bail, Result};
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -169,6 +169,8 @@ pub enum ClientMessage {
     Bye,
     /// M4 touch/stylus input (newline JSON, flat fields plus `type:"input"`).
     Input(InputMessage),
+    /// M5 keyboard input (newline JSON, flat fields plus `type:"key"`).
+    Key(KeyMessage),
 }
 
 fn deserialize_input_request<'de, D>(
@@ -346,6 +348,18 @@ mod tests {
                 timestamp_us: 123457000,
                 modifiers: vec!["shift".to_string()],
             }),
+            ClientMessage::Key(KeyMessage {
+                keycode: 30,
+                phase: KeyPhase::Down,
+                modifiers: vec!["shift".to_string()],
+                timestamp_us: 123456,
+            }),
+            ClientMessage::Key(KeyMessage {
+                keycode: 30,
+                phase: KeyPhase::Up,
+                modifiers: Vec::new(),
+                timestamp_us: 123556,
+            }),
         ];
 
         for original in messages {
@@ -488,6 +502,7 @@ mod tests {
                 version: 1,
                 touch: true,
                 pen: true,
+                keyboard: true,
                 max_contacts: 7,
             }),
         };
@@ -495,6 +510,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
         assert_eq!(value["type"], "hello");
         assert_eq!(value["input"]["version"], 1);
+        assert_eq!(value["input"]["keyboard"], true);
         assert_eq!(value["input"]["max_contacts"], 7);
         assert_eq!(decode_client_line(line.trim_end()).unwrap(), hello);
 
@@ -512,6 +528,7 @@ mod tests {
             touch: true,
             pen: true,
             eraser: true,
+            keyboard: true,
             max_contacts: 5,
             coordinate_space: "video_content".to_string(),
         };
@@ -555,6 +572,45 @@ mod tests {
     }
 
     #[test]
+    fn stream_start_keyboard_only_grant_emits_input_object() {
+        let grant = InputGrant {
+            version: 1,
+            touch: false,
+            pen: false,
+            eraser: false,
+            keyboard: true,
+            max_contacts: 10,
+            coordinate_space: "video_content".to_string(),
+        };
+        let start = HostMessage::StreamStart {
+            protocol: PROTOCOL_VERSION,
+            session_id: "kbonly".to_string(),
+            codec: "h264".to_string(),
+            profile: "main".to_string(),
+            width: 320,
+            height: 240,
+            fps: 10,
+            bitrate: 400_000,
+            gop_frames: 10,
+            color: ColorInfo::bt709_limited(),
+            source: "test-pattern".to_string(),
+            input: Some(grant.clone()),
+        };
+        let packet = encode_host_message(&start).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&packet[MEDIA_HEADER_SIZE..]).unwrap();
+        assert_eq!(value["type"], "stream_start");
+        assert_eq!(value["input"]["version"], 1);
+        assert_eq!(value["input"]["touch"], false);
+        assert_eq!(value["input"]["pen"], false);
+        assert_eq!(value["input"]["eraser"], false);
+        assert_eq!(value["input"]["keyboard"], true);
+        assert_eq!(value["input"]["coordinate_space"], "video_content");
+        let parsed: HostMessage = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, start);
+    }
+
+    #[test]
     fn input_message_round_trip_and_defaults() {
         let raw = r#"{"type":"input","tool":"touch","phase":"down","contact":0,"x":0.5,"y":0.25}"#;
         let parsed = decode_client_line(raw).unwrap();
@@ -585,6 +641,46 @@ mod tests {
         assert_eq!(value["type"], "input");
         assert_eq!(value["tool"], "pen");
         assert_eq!(value["phase"], "hover");
+        assert_eq!(
+            decode_client_line(line.trim_end()).unwrap(),
+            decode_client_line(line.trim_end()).unwrap()
+        );
+    }
+
+    #[test]
+    fn key_message_round_trip_and_defaults() {
+        let raw = r#"{"type":"key","keycode":30,"phase":"down","modifiers":["shift"],"timestamp_us":123456}"#;
+        let parsed = decode_client_line(raw).unwrap();
+        assert_eq!(
+            parsed,
+            ClientMessage::Key(KeyMessage {
+                keycode: 30,
+                phase: KeyPhase::Down,
+                modifiers: vec!["shift".to_string()],
+                timestamp_us: 123456,
+            })
+        );
+        let raw = r#"{"type":"key","keycode":30,"phase":"up"}"#;
+        let parsed = decode_client_line(raw).unwrap();
+        match parsed {
+            ClientMessage::Key(message) => {
+                assert_eq!(message.keycode, 30);
+                assert_eq!(message.phase, KeyPhase::Up);
+                assert!(message.modifiers.is_empty());
+                assert_eq!(message.timestamp_us, 0);
+            }
+            other => panic!("expected key, got {other:?}"),
+        }
+        let line = encode_client_line(&ClientMessage::Key(KeyMessage {
+            keycode: 30,
+            phase: KeyPhase::Repeat,
+            modifiers: vec!["ctrl".to_string()],
+            timestamp_us: 9,
+        }))
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(value["type"], "key");
+        assert_eq!(value["phase"], "repeat");
         assert_eq!(
             decode_client_line(line.trim_end()).unwrap(),
             decode_client_line(line.trim_end()).unwrap()

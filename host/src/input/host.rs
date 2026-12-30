@@ -19,6 +19,7 @@ pub enum ForceNoInput {
     None,
     Touch,
     Pen,
+    Keyboard,
     All,
 }
 
@@ -27,6 +28,7 @@ impl ForceNoInput {
         match value {
             "touch" => Some(ForceNoInput::Touch),
             "pen" => Some(ForceNoInput::Pen),
+            "keyboard" => Some(ForceNoInput::Keyboard),
             "all" => Some(ForceNoInput::All),
             "none" => Some(ForceNoInput::None),
             _ => None,
@@ -38,6 +40,7 @@ impl ForceNoInput {
             ForceNoInput::None => "none",
             ForceNoInput::Touch => "touch",
             ForceNoInput::Pen => "pen",
+            ForceNoInput::Keyboard => "keyboard",
             ForceNoInput::All => "all",
         }
     }
@@ -50,6 +53,10 @@ impl ForceNoInput {
         matches!(self, ForceNoInput::Pen | ForceNoInput::All)
     }
 
+    pub fn blocks_keyboard(self) -> bool {
+        matches!(self, ForceNoInput::Keyboard | ForceNoInput::All)
+    }
+
     pub fn apply(self, availability: InputAvailability) -> InputAvailability {
         let mut out = availability;
         if self.blocks_touch() {
@@ -58,6 +65,9 @@ impl ForceNoInput {
         if self.blocks_pen() {
             out.pen = false;
             out.eraser = false;
+        }
+        if self.blocks_keyboard() {
+            out.keyboard = false;
         }
         out
     }
@@ -88,6 +98,7 @@ pub struct InputConfig {
     pub log: Option<std::path::PathBuf>,
     pub palm_rejection: PalmRejection,
     pub palm_guard_ms: u64,
+    pub scroll_threshold_px: u32,
     pub force_no_input: ForceNoInput,
 }
 
@@ -99,6 +110,7 @@ impl Default for InputConfig {
             log: None,
             palm_rejection: PalmRejection::Pen,
             palm_guard_ms: 150,
+            scroll_threshold_px: 4,
             force_no_input: ForceNoInput::None,
         }
     }
@@ -117,6 +129,12 @@ impl InputConfig {
             bail!(
                 "--palm-guard-ms must be between 0 and 2000 (got {})",
                 self.palm_guard_ms
+            );
+        }
+        if self.scroll_threshold_px > 10_000 {
+            bail!(
+                "--scroll-threshold-px must be between 0 and 10000 (got {})",
+                self.scroll_threshold_px
             );
         }
         if self.sink == InputSink::Fake && self.log.is_none() {
@@ -161,6 +179,19 @@ impl InputBackend for DisabledBackend {
         Ok(())
     }
 
+    fn key(
+        &mut self,
+        _keycode: u32,
+        _phase: crate::input::protocol::KeyPhase,
+        _modifiers: &[crate::input::protocol::Modifier],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn scroll(&mut self, _dx: i32, _dy: i32) -> Result<()> {
+        Ok(())
+    }
+
     fn release_all(&mut self, _reason: crate::input::backend::ReleaseReason) -> Result<()> {
         Ok(())
     }
@@ -181,8 +212,20 @@ impl std::fmt::Debug for InputHost {
 
 pub fn log_backend_line(availability: &InputAvailability, status: &str, reason: &str) {
     let reason = reason.replace(['\n', '\r'], " ");
+    let keyboard = if status == "disabled" {
+        "off"
+    } else if availability.keyboard {
+        "on"
+    } else {
+        "unavailable"
+    };
+    let gesture = if status != "disabled" && availability.touch {
+        "scroll"
+    } else {
+        "off"
+    };
     eprintln!(
-        "input: backend touch={} pen={} eraser={} max_contacts={} status={} reason={}",
+        "input: backend touch={} pen={} eraser={} keyboard={} gesture={} max_contacts={} status={} reason={}",
         if availability.touch {
             "hyprland-pointer"
         } else {
@@ -194,6 +237,8 @@ pub fn log_backend_line(availability: &InputAvailability, status: &str, reason: 
             "unavailable"
         },
         if availability.eraser { "yes" } else { "no" },
+        keyboard,
+        gesture,
         MAX_CONTACTS_LIMIT,
         status,
         reason,
@@ -227,7 +272,7 @@ impl InputHost {
                     .expect("validated fake sink requires input log");
                 let fake = FakeBackend::open(path)?;
                 let availability = config.force_no_input.apply(InputAvailability::fake());
-                let ready = availability.touch || availability.pen;
+                let ready = availability.touch || availability.pen || availability.keyboard;
                 let reason = if config.force_no_input != ForceNoInput::None {
                     format!(
                         "fake-sink force-no-input={}",
@@ -250,7 +295,7 @@ impl InputHost {
                 let real = RealBackend::probe_with_force(config.force_no_input);
                 let availability = config.force_no_input.apply(real.capabilities());
                 let reason = real.reason();
-                let ready = availability.touch || availability.pen;
+                let ready = availability.touch || availability.pen || availability.keyboard;
                 log_backend_line(
                     &availability,
                     if ready { "ready" } else { "unavailable" },
@@ -318,23 +363,30 @@ mod tests {
         assert_eq!(ForceNoInput::None.apply(fake), fake);
 
         let touch = ForceNoInput::Touch.apply(fake);
-        assert!(!touch.touch && touch.pen && touch.eraser);
+        assert!(!touch.touch && touch.pen && touch.eraser && touch.keyboard);
         assert_eq!(touch.max_contacts, MAX_CONTACTS_LIMIT);
 
         let pen = ForceNoInput::Pen.apply(fake);
-        assert!(pen.touch && !pen.pen && !pen.eraser);
+        assert!(pen.touch && !pen.pen && !pen.eraser && pen.keyboard);
+
+        let keyboard = ForceNoInput::Keyboard.apply(fake);
+        assert!(keyboard.touch && keyboard.pen && keyboard.eraser && !keyboard.keyboard);
 
         let all = ForceNoInput::All.apply(fake);
-        assert!(!all.touch && !all.pen && !all.eraser);
+        assert!(!all.touch && !all.pen && !all.eraser && !all.keyboard);
     }
 
     #[test]
     fn force_parsing_is_explicit() {
         assert_eq!(ForceNoInput::parse("touch"), Some(ForceNoInput::Touch));
         assert_eq!(ForceNoInput::parse("pen"), Some(ForceNoInput::Pen));
+        assert_eq!(
+            ForceNoInput::parse("keyboard"),
+            Some(ForceNoInput::Keyboard)
+        );
         assert_eq!(ForceNoInput::parse("all"), Some(ForceNoInput::All));
         assert_eq!(ForceNoInput::parse("none"), Some(ForceNoInput::None));
         assert_eq!(ForceNoInput::parse(""), None);
-        assert_eq!(ForceNoInput::parse("keyboard"), None);
+        assert_eq!(ForceNoInput::parse("bogus"), None);
     }
 }

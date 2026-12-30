@@ -2,7 +2,7 @@
 
 use crate::input::geometry::{InputGeometry, PenMapping};
 use crate::input::protocol::InputAvailability;
-use crate::input::protocol::{InputPhase, InputTool, Modifier};
+use crate::input::protocol::{InputPhase, InputTool, KeyPhase, Modifier};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +71,15 @@ pub enum BackendAction {
         pressed: bool,
     },
     Tablet(TabletAction),
+    Key {
+        keycode: u32,
+        phase: KeyPhase,
+        modifiers: Vec<Modifier>,
+    },
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
     ReleaseAll {
         reason: ReleaseReason,
     },
@@ -109,6 +118,10 @@ pub trait InputBackend: Send {
     fn modifiers(&mut self, keys: &[Modifier], pressed: bool) -> Result<()>;
 
     fn tablet(&mut self, action: &TabletAction) -> Result<()>;
+
+    fn key(&mut self, keycode: u32, phase: KeyPhase, modifiers: &[Modifier]) -> Result<()>;
+
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<()>;
 
     fn release_all(&mut self, reason: ReleaseReason) -> Result<()>;
 }

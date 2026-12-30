@@ -5,7 +5,7 @@ use crate::input::backend::{
     InputBackend, PointerButton, PreparedBackend, ReleaseReason, TabletAction,
 };
 use crate::input::geometry::{InputGeometry, PenMapping};
-use crate::input::protocol::{InputAvailability, Modifier};
+use crate::input::protocol::{InputAvailability, KeyPhase, Modifier};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
@@ -128,6 +128,26 @@ impl InputBackend for FakeBackend {
             "tilt_x": action.tilt_x,
             "tilt_y": action.tilt_y,
             "mapping": action.mapping.as_str(),
+        }));
+        Ok(())
+    }
+
+    fn key(&mut self, keycode: u32, phase: KeyPhase, modifiers: &[Modifier]) -> Result<()> {
+        let names: Vec<&str> = modifiers.iter().map(|key| key.as_str()).collect();
+        self.write_record(json!({
+            "action": "key",
+            "keycode": keycode,
+            "phase": phase.as_str(),
+            "modifiers": names,
+        }));
+        Ok(())
+    }
+
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+        self.write_record(json!({
+            "action": "scroll",
+            "dx": dx,
+            "dy": dy,
         }));
         Ok(())
     }

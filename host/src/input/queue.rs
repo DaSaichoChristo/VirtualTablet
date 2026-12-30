@@ -1,6 +1,9 @@
 //! Bounded input queue, token bucket, session counters, and line ingestion.
 
-use crate::input::protocol::{validate_input, InputGrant, InputMessage, ValidatedInput};
+use crate::input::protocol::{
+    validate_input, validate_key, InputGrant, InputMessage, KeyMessage, ValidatedInput,
+    ValidatedKey,
+};
 use crate::input::router::RouterCounters;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -46,8 +49,20 @@ impl TokenBucket {
 }
 
 #[derive(Debug, Clone)]
+pub enum InputEvent {
+    Input(ValidatedInput),
+    Key(ValidatedKey),
+}
+
+impl InputEvent {
+    fn is_move_or_hover(&self) -> bool {
+        matches!(self, InputEvent::Input(input) if input.phase.is_move_or_hover())
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct QueuedInput {
-    pub input: ValidatedInput,
+    pub event: InputEvent,
     pub received_at: Instant,
 }
 
@@ -73,24 +88,31 @@ impl InputQueue {
     }
 
     /// Push an event, coalescing pending moves/hovers per (tool, contact) and
-    /// evicting oldest non-terminal moves when full. Returns the number of
-    /// events dropped (including a dropped incoming terminal when full).
+    /// evicting oldest non-terminal moves when full. Key events are never
+    /// coalesced or evicted. Returns the number of events dropped (including a
+    /// dropped incoming terminal when full).
     pub fn push(&self, event: QueuedInput) -> u64 {
         let mut state = self.state.lock().unwrap();
         let queue = &mut state.queue;
-        let incoming_move = event.input.phase.is_move_or_hover();
+        let incoming_move = event.event.is_move_or_hover();
         if incoming_move {
-            // Only coalesce with the newest pending event for the same
-            // (tool, contact) when it is itself a move/hover; never reorder
-            // across a terminal down/up/cancel boundary.
-            if let Some(index) = queue.iter().rposition(|existing| {
-                existing.input.tool == event.input.tool
-                    && existing.input.contact == event.input.contact
-            }) {
-                if queue[index].input.phase.is_move_or_hover() {
-                    queue[index] = event;
-                    self.cv.notify_one();
-                    return 1;
+            if let InputEvent::Input(incoming) = &event.event {
+                // Only coalesce with the newest pending event for the same
+                // (tool, contact) when it is itself a move/hover; never
+                // reorder across a terminal down/up/cancel boundary.
+                if let Some(index) = queue.iter().rposition(|existing| {
+                    matches!(
+                        &existing.event,
+                        InputEvent::Input(existing)
+                            if existing.tool == incoming.tool
+                                && existing.contact == incoming.contact
+                    )
+                }) {
+                    if queue[index].event.is_move_or_hover() {
+                        queue[index] = event;
+                        self.cv.notify_one();
+                        return 1;
+                    }
                 }
             }
         }
@@ -98,7 +120,7 @@ impl InputQueue {
         if queue.len() >= self.capacity {
             if let Some(index) = queue
                 .iter()
-                .position(|existing| existing.input.phase.is_move_or_hover())
+                .position(|existing| existing.event.is_move_or_hover())
             {
                 queue.remove(index);
                 dropped += 1;
@@ -149,6 +171,8 @@ pub struct InputCounters {
     pub rejected: u64,
     pub dropped: u64,
     pub suppressed_touch: u64,
+    pub keys: u64,
+    pub scroll_events: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -250,10 +274,14 @@ impl InputSessionStats {
         let suppressed = after
             .suppressed_touch
             .saturating_sub(before.suppressed_touch);
+        let keys = after.keys.saturating_sub(before.keys);
+        let scroll_events = after.scroll_events.saturating_sub(before.scroll_events);
         self.update(|bucket| {
             bucket.counters.accepted += accepted;
             bucket.counters.rejected += rejected;
             bucket.counters.suppressed_touch += suppressed;
+            bucket.counters.keys += keys;
+            bucket.counters.scroll_events += scroll_events;
         });
     }
 
@@ -311,25 +339,35 @@ impl RejectLogger {
 pub enum ParsedInputLine {
     NotInput,
     Input(Result<InputMessage, String>),
+    Key(Result<KeyMessage, String>),
     MalformedJson(String),
 }
 
 fn compact_looks_like_input(line: &str) -> bool {
     let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.starts_with("{\"type\":\"input\"")
+    compact.starts_with("{\"type\":\"input\"") || compact.starts_with("{\"type\":\"key\"")
 }
 
-/// Parse once and classify a client line as an input message (or not).
+/// Parse once and classify a client line as an input/key message (or not).
 pub fn parse_input_line(line: &str) -> ParsedInputLine {
     let trimmed = line.trim();
     match serde_json::from_str::<Value>(trimmed) {
         Ok(value) => {
-            if value.get("type").and_then(Value::as_str) != Some("input") {
-                return ParsedInputLine::NotInput;
-            }
-            match serde_json::from_value::<InputMessage>(value) {
-                Ok(message) => ParsedInputLine::Input(Ok(message)),
-                Err(error) => ParsedInputLine::Input(Err(error.to_string())),
+            let kind = value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            match kind.as_str() {
+                "input" => match serde_json::from_value::<InputMessage>(value) {
+                    Ok(message) => ParsedInputLine::Input(Ok(message)),
+                    Err(error) => ParsedInputLine::Input(Err(error.to_string())),
+                },
+                "key" => match serde_json::from_value::<KeyMessage>(value) {
+                    Ok(message) => ParsedInputLine::Key(Ok(message)),
+                    Err(error) => ParsedInputLine::Key(Err(error.to_string())),
+                },
+                _ => ParsedInputLine::NotInput,
             }
         }
         Err(error) => {
@@ -390,12 +428,33 @@ impl InputPipeline {
             return;
         }
         self.stats.record_event();
-        let message = match parsed {
-            ParsedInputLine::Input(Ok(message)) => message,
+        let event = match parsed {
+            ParsedInputLine::Input(Ok(message)) => match validate_input(&message, &self.grant) {
+                Ok(validated) => InputEvent::Input(validated),
+                Err(rejection) => {
+                    self.stats.record_rejected(1);
+                    self.logger.log_reason(rejection.reason);
+                    return;
+                }
+            },
             ParsedInputLine::Input(Err(error)) => {
                 self.stats.record_rejected(1);
                 self.logger
                     .log_reason(format!("malformed input message: {error}"));
+                return;
+            }
+            ParsedInputLine::Key(Ok(message)) => match validate_key(&message, &self.grant) {
+                Ok(validated) => InputEvent::Key(validated),
+                Err(rejection) => {
+                    self.stats.record_rejected(1);
+                    self.logger.log_reason(rejection.reason);
+                    return;
+                }
+            },
+            ParsedInputLine::Key(Err(error)) => {
+                self.stats.record_rejected(1);
+                self.logger
+                    .log_reason(format!("malformed key message: {error}"));
                 return;
             }
             ParsedInputLine::MalformedJson(error) => {
@@ -405,14 +464,6 @@ impl InputPipeline {
                 return;
             }
             ParsedInputLine::NotInput => return,
-        };
-        let validated = match validate_input(&message, &self.grant) {
-            Ok(validated) => validated,
-            Err(rejection) => {
-                self.stats.record_rejected(1);
-                self.logger.log_reason(rejection.reason);
-                return;
-            }
         };
         let allowed = {
             let mut bucket = self.bucket.lock().unwrap();
@@ -425,7 +476,7 @@ impl InputPipeline {
             return;
         }
         let dropped = self.queue.push(QueuedInput {
-            input: validated,
+            event,
             received_at: now,
         });
         if dropped > 0 {
@@ -433,8 +484,8 @@ impl InputPipeline {
         }
     }
 
-    /// Count an input line as rejected without enqueueing it (before `ready`
-    /// or when no input grant exists).
+    /// Count an input/key line as rejected without enqueueing it (before
+    /// `ready` or when no input grant exists).
     pub fn reject_line(&self, line: &str, reason: &str) -> bool {
         match parse_input_line(line) {
             ParsedInputLine::NotInput => false,
@@ -518,14 +569,14 @@ mod tests {
         let queue = InputQueue::new(4);
         assert_eq!(
             queue.push(QueuedInput {
-                input: valid_input(InputPhase::Down, 0, 0),
+                event: InputEvent::Input(valid_input(InputPhase::Down, 0, 0)),
                 received_at: now,
             }),
             0
         );
         assert_eq!(
             queue.push(QueuedInput {
-                input: valid_input(InputPhase::Move, 0, 1),
+                event: InputEvent::Input(valid_input(InputPhase::Move, 0, 1)),
                 received_at: now,
             }),
             0
@@ -533,25 +584,34 @@ mod tests {
         // Replacing the pending move drops the old sample.
         assert_eq!(
             queue.push(QueuedInput {
-                input: valid_input(InputPhase::Move, 0, 2),
+                event: InputEvent::Input(valid_input(InputPhase::Move, 0, 2)),
                 received_at: now,
             }),
             1
         );
         assert_eq!(
             queue.push(QueuedInput {
-                input: valid_input(InputPhase::Up, 0, 3),
+                event: InputEvent::Input(valid_input(InputPhase::Up, 0, 3)),
                 received_at: now,
             }),
             0
         );
         let stop = AtomicBool::new(false);
         let first = queue.pop_wait(&stop, Duration::from_millis(1)).unwrap();
-        assert_eq!(first.input.phase, InputPhase::Down);
+        let InputEvent::Input(first) = first.event else {
+            panic!("expected input");
+        };
+        assert_eq!(first.phase, InputPhase::Down);
         let second = queue.pop_wait(&stop, Duration::from_millis(1)).unwrap();
-        assert_eq!(second.input.timestamp_us, 2);
+        let InputEvent::Input(second) = second.event else {
+            panic!("expected input");
+        };
+        assert_eq!(second.timestamp_us, 2);
         let third = queue.pop_wait(&stop, Duration::from_millis(1)).unwrap();
-        assert_eq!(third.input.phase, InputPhase::Up);
+        let InputEvent::Input(third) = third.event else {
+            panic!("expected input");
+        };
+        assert_eq!(third.phase, InputPhase::Up);
         assert!(queue.pop_wait(&stop, Duration::from_millis(1)).is_none());
     }
 
@@ -561,14 +621,14 @@ mod tests {
         let queue = InputQueue::new(2);
         assert_eq!(
             queue.push(QueuedInput {
-                input: valid_input(InputPhase::Down, 0, 0),
+                event: InputEvent::Input(valid_input(InputPhase::Down, 0, 0)),
                 received_at: now,
             }),
             0
         );
         assert_eq!(
             queue.push(QueuedInput {
-                input: valid_input(InputPhase::Move, 0, 1),
+                event: InputEvent::Input(valid_input(InputPhase::Move, 0, 1)),
                 received_at: now,
             }),
             0
@@ -576,7 +636,7 @@ mod tests {
         // Full; this terminal evicts the old move.
         assert_eq!(
             queue.push(QueuedInput {
-                input: valid_input(InputPhase::Up, 0, 2),
+                event: InputEvent::Input(valid_input(InputPhase::Up, 0, 2)),
                 received_at: now,
             }),
             1
@@ -584,7 +644,7 @@ mod tests {
         // Full of terminals now; incoming is dropped.
         assert_eq!(
             queue.push(QueuedInput {
-                input: valid_input(InputPhase::Cancel, 0, 3),
+                event: InputEvent::Input(valid_input(InputPhase::Cancel, 0, 3)),
                 received_at: now,
             }),
             1
@@ -597,6 +657,7 @@ mod tests {
             version: 1,
             touch: true,
             pen: true,
+            keyboard: false,
             max_contacts: 2,
         };
         let grant = negotiate_input(Some(&request), &InputAvailability::fake(), true).unwrap();
@@ -614,5 +675,63 @@ mod tests {
         assert_eq!(snap.counters.rejected, 2);
         assert_eq!(snap.counters.accepted, 0);
         assert!(!pipeline.ingest_line(r#"{"type":"ready"}"#, now));
+    }
+
+    #[test]
+    fn key_lines_parse_validate_and_classify() {
+        let request = InputRequest {
+            version: 1,
+            touch: false,
+            pen: false,
+            keyboard: true,
+            max_contacts: 10,
+        };
+        let grant = negotiate_input(Some(&request), &InputAvailability::fake(), true).unwrap();
+        let now = Instant::now();
+        let pipeline = InputPipeline::new(grant, now);
+        let down =
+            r#"{"type":"key","keycode":30,"phase":"down","modifiers":["shift"],"timestamp_us":5}"#;
+        let up = r#"{"type":"key","keycode":30,"phase":"up"}"#;
+        let bad = r#"{"type":"key","keycode":0,"phase":"down"}"#;
+        let malformed = r#"{"type":"key","keycode":"a","phase":"down"}"#;
+        assert!(pipeline.ingest_line(down, now));
+        assert!(pipeline.ingest_line(up, now));
+        assert!(pipeline.ingest_line(bad, now));
+        assert!(pipeline.ingest_line(malformed, now));
+        let snapshot = pipeline.stats.snapshot_session();
+        assert_eq!(snapshot.counters.events, 4);
+        assert_eq!(snapshot.counters.rejected, 2);
+        let queued = pipeline
+            .queue
+            .pop_wait(&AtomicBool::new(false), Duration::from_millis(1))
+            .unwrap();
+        match queued.event {
+            InputEvent::Key(key) => {
+                assert_eq!(key.keycode, 30);
+                assert_eq!(key.phase, crate::input::protocol::KeyPhase::Down);
+                assert_eq!(key.modifiers, vec![crate::input::protocol::Modifier::Shift]);
+            }
+            _ => panic!("expected key"),
+        }
+        assert!(!pipeline.ingest_line(r#"{"type":"ready"}"#, now));
+        assert!(!pipeline.ingest_line(r#"{"type":"keyboard"}"#, now));
+    }
+
+    #[test]
+    fn key_line_without_keyboard_grant_rejects() {
+        let request = InputRequest {
+            version: 1,
+            touch: true,
+            pen: false,
+            keyboard: false,
+            max_contacts: 4,
+        };
+        let grant = negotiate_input(Some(&request), &InputAvailability::fake(), true).unwrap();
+        let now = Instant::now();
+        let pipeline = InputPipeline::new(grant, now);
+        let line = r#"{"type":"key","keycode":30,"phase":"down"}"#;
+        assert!(pipeline.ingest_line(line, now));
+        let snapshot = pipeline.stats.snapshot_session();
+        assert_eq!(snapshot.counters.rejected, 1);
     }
 }

@@ -699,12 +699,14 @@ fn handle_connection<C: SessionController>(
             )?;
             if let Some(grant) = &input_grant {
                 eprintln!(
-                    "input: session session={} touch={} pen={} eraser={} max_contacts={}",
+                    "input: session session={} touch={} pen={} eraser={} max_contacts={} keyboard={} gesture={}",
                     session_id,
                     if grant.touch { "on" } else { "off" },
                     if grant.pen { "on" } else { "off" },
                     if grant.eraser { "on" } else { "off" },
                     grant.max_contacts,
+                    if grant.keyboard { "on" } else { "off" },
+                    if grant.touch { "scroll" } else { "off" },
                 );
             }
             let input_pipeline = input_grant
@@ -1100,7 +1102,7 @@ fn stream_frames<C: SessionController>(
                                 release_reason = ReleaseReason::Bye;
                                 client_gone = true;
                             }
-                            Ok(ClientMessage::Input(_)) => {
+                            Ok(ClientMessage::Input(_)) | Ok(ClientMessage::Key(_)) => {
                                 // Handled by the raw-input path above.
                             }
                             Ok(ClientMessage::Hello { .. }) => {
@@ -1337,13 +1339,15 @@ fn stream_frames<C: SessionController>(
                 if let Some(input) = &input_session {
                     let snapshot = input.snapshot_interval();
                     eprintln!(
-                        "input stats: session={} events={} accepted={} rejected={} dropped={} suppressed_touch={} input_latency_avg_ms={:.2} input_latency_max_ms={:.2}",
+                        "input stats: session={} events={} accepted={} rejected={} dropped={} suppressed_touch={} keys={} scroll_events={} input_latency_avg_ms={:.2} input_latency_max_ms={:.2}",
                         session_id,
                         snapshot.counters.events,
                         snapshot.counters.accepted,
                         snapshot.counters.rejected,
                         snapshot.counters.dropped,
                         snapshot.counters.suppressed_touch,
+                        snapshot.counters.keys,
+                        snapshot.counters.scroll_events,
                         snapshot.latency_avg_ms,
                         snapshot.latency_max_ms,
                     );
@@ -1475,13 +1479,15 @@ fn stream_frames<C: SessionController>(
             release_reason.as_str()
         );
         eprintln!(
-            "input summary: session={} events={} accepted={} rejected={} dropped={} suppressed_touch={} input_latency_avg_ms={:.2} input_latency_max_ms={:.2}",
+            "input summary: session={} events={} accepted={} rejected={} dropped={} suppressed_touch={} keys={} scroll_events={} input_latency_avg_ms={:.2} input_latency_max_ms={:.2}",
             session_id,
             totals.counters.events,
             totals.counters.accepted,
             totals.counters.rejected,
             totals.counters.dropped,
             totals.counters.suppressed_touch,
+            totals.counters.keys,
+            totals.counters.scroll_events,
             totals.latency_avg_ms,
             totals.latency_max_ms,
         );

@@ -277,6 +277,7 @@ fn request(touch: bool, pen: bool, max_contacts: u32) -> InputRequest {
         version: 1,
         touch,
         pen,
+        keyboard: false,
         max_contacts,
     }
 }
