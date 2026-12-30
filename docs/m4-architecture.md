@@ -259,13 +259,18 @@ Backend actions (backend-neutral, produced by the pure router and consumed by
 real or fake backends):
 
 1. `pointer_move_absolute(gx, gy)` — move the Hyprland cursor to the global
-   logical coordinate. Real backend uses a persistent Hyprland IPC connection
-   (command socket under `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/`,
-   not a spawned `hyprctl` per motion) issuing the absolute cursor move
-   dispatch (`dispatch movecursor X Y` on 0.57.2; implementation must verify
-   the exact accepted syntax in an early spike and log/probe it). One IPC
-   round-trip is awaited per move, coalescing to the latest position if the
-   queue backs up.
+   logical coordinate. Real backend uses the Hyprland command socket
+   (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`, not a
+   spawned `hyprctl` per motion) issuing the absolute cursor move dispatcher
+   `dispatch hl.dsp.cursor.move({ x = X, y = Y })` (the legacy `dispatch
+   movecursor X Y` fails on 0.57.2 with a Lua syntax error). **The command
+   socket handles one request per connection** (a second request on the same
+   connection raises `BrokenPipeError`), so the backend opens a fresh
+   connection per command; "persistent" here means no per-event `hyprctl`
+   subprocess, not a long-lived socket. The dispatcher is capability-probed
+   (`repl return type(hl.dsp.cursor.move)`) at startup without warping the
+   cursor. One request is sent per move, coalescing to the latest position if
+   the queue backs up.
 2. `pointer_button(button="left", pressed=bool)` — delivered by a host-owned
    uinput virtual mouse (`Virtual Tablet Pointer`; `EV_KEY BTN_LEFT`, `EV_REL`
    axes declared, zero relative motion) because clicking/dragging works
@@ -642,7 +647,7 @@ Capture details:
 
 | Risk | Mitigation / fallback |
 |---|---|
-| Hyprland version/IPC syntax differs (`movecursor` dispatcher, Lua eval, output-associated tablet mapping). | Early implementation spike on installed Hyprland 0.57.2, pinned command + capability probe at startup. Persistent IPC socket, never process-per-event. If absolute cursor dispatch is unavailable, fall back to uinput relative mouse with cursor-position closed loop (query `cursorpos`, inject relative delta) if reliable; otherwise disable touch only and advertise `touch=false`. Pen backend can still run independently. |
+| Hyprland version/IPC syntax differs (`hl.dsp.cursor.move` dispatcher, Lua eval, output-associated tablet mapping). | Implemented spike on Hyprland 0.57.2: `dispatch hl.dsp.cursor.move({ x=…, y=… })` is the correct dispatcher (legacy `movecursor` fails); command socket is one-request-per-connection, so the backend opens a fresh connection per command (no `hyprctl` subprocess). Dispatcher is capability-probed at startup. If absolute cursor dispatch proves unreliable at runtime, fall back to uinput relative mouse with cursor-position closed loop; otherwise disable touch only and advertise `touch=false`. Pen backend can still run independently. |
 | `/dev/uinput` missing/unwritable or `uinput` module not loaded. | Host logs `input: ... status=unavailable reason=...`, advertises no pen (and no touch if virtual mouse cannot be created), video continues unchanged. `setup-host.sh`/README document udev rule/module/group; tests use fake sink so CI never needs `/dev/uinput`. |
 | libinput/Hyprland tablet mapping covers wrong monitor or all monitors. | Two-mode pure mapping (`output` preferred, `layout` fallback) logged before grant; refresh geometry per session; acceptance requires pen to affect only owned output. If neither mapping is reliable on 0.57.2, pen is disabled rather than injecting wrong-monitor strokes; document limitation. |
 | Monitor layout/geometry changes mid-stream (new monitor, output move). | Geometry resolved at `prepare_session` after any output recreation; refresh on monitor-change events or a bounded poll; stale geometry only misplaces input until refresh, never affects video. Document mid-stream layout change limitation if refresh is unavailable. |
