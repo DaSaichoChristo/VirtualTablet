@@ -7,7 +7,7 @@ use crate::input::backend::{
 };
 use crate::input::geometry::{InputGeometry, PenMapping};
 use crate::input::host::ForceNoInput;
-use crate::input::protocol::{InputAvailability, Modifier};
+use crate::input::protocol::{InputAvailability, KeyPhase, Modifier};
 use crate::input::uinput::{probe_uinput, UinputKeyboard, UinputMouse, UinputTablet};
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
@@ -136,18 +136,12 @@ impl HyprlandIpc {
 pub struct HyprlandPointerBackend {
     ipc: HyprlandIpc,
     mouse: UinputMouse,
-    keyboard: UinputKeyboard,
 }
 
 impl HyprlandPointerBackend {
     fn create(ipc: HyprlandIpc) -> Result<Self> {
         let mouse = UinputMouse::create()?;
-        let keyboard = UinputKeyboard::create()?;
-        Ok(Self {
-            ipc,
-            mouse,
-            keyboard,
-        })
+        Ok(Self { ipc, mouse })
     }
 
     fn move_cursor(&mut self, x: i32, y: i32) -> Result<()> {
@@ -158,25 +152,12 @@ impl HyprlandPointerBackend {
         self.mouse.button(button, pressed)
     }
 
-    fn modifiers(&mut self, keys: &[Modifier], pressed: bool) -> Result<()> {
-        self.keyboard.modifiers(keys, pressed)
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+        self.mouse.scroll(dx, dy)
     }
 
     fn release_all(&mut self) -> Result<()> {
-        let mut first_error = None;
-        if let Err(error) = self.mouse.release_all() {
-            first_error = Some(error);
-        }
-        if let Err(error) = self.keyboard.release_all() {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-        if let Some(error) = first_error {
-            Err(error)
-        } else {
-            Ok(())
-        }
+        self.mouse.release_all()
     }
 }
 
@@ -219,6 +200,8 @@ pub struct RealBackend {
     uinput_reason: Option<String>,
     capabilities: InputAvailability,
     pointer: Option<HyprlandPointerBackend>,
+    /// Single shared uinput keyboard for touch modifiers and keyboard input.
+    keyboard: Option<UinputKeyboard>,
     tablet: Option<UinputTabletBackend>,
     tablet_key: Option<TabletKey>,
     force: ForceNoInput,
@@ -242,6 +225,7 @@ impl RealBackend {
                 uinput_reason: None,
                 capabilities: InputAvailability::none(),
                 pointer: None,
+                keyboard: None,
                 tablet: None,
                 tablet_key: None,
                 force,
@@ -257,10 +241,12 @@ impl RealBackend {
         };
         let touch = uinput_ok && ipc.is_some() && !force.blocks_touch();
         let pen = uinput_ok && !force.blocks_pen();
+        let keyboard = uinput_ok && !force.blocks_keyboard();
         let capabilities = InputAvailability {
             touch,
             pen,
             eraser: pen,
+            keyboard,
             max_contacts: crate::input::protocol::MAX_CONTACTS_LIMIT,
         };
         Self {
@@ -270,6 +256,7 @@ impl RealBackend {
             uinput_reason,
             capabilities,
             pointer: None,
+            keyboard: None,
             tablet: None,
             tablet_key: None,
             force,
@@ -288,14 +275,14 @@ impl RealBackend {
             reasons.push(reason.clone());
         }
         if let Some(reason) = &self.hypr_reason {
-            if self.capabilities.pen {
+            if self.capabilities.pen || self.capabilities.keyboard {
                 reasons.push(format!("touch unavailable: {reason}"));
             } else {
                 reasons.push(reason.clone());
             }
         }
         if reasons.is_empty() {
-            if self.capabilities.touch || self.capabilities.pen {
+            if self.capabilities.touch || self.capabilities.pen || self.capabilities.keyboard {
                 "ready".to_string()
             } else {
                 "no input backend available".to_string()
@@ -304,6 +291,25 @@ impl RealBackend {
             reasons.join("; ")
         }
     }
+
+    fn ensure_keyboard(&mut self) -> bool {
+        if self.keyboard.is_some() {
+            return true;
+        }
+        match UinputKeyboard::create() {
+            Ok(keyboard) => {
+                self.keyboard = Some(keyboard);
+                self.capabilities.keyboard = !self.force.blocks_keyboard();
+                true
+            }
+            Err(error) => {
+                self.capabilities.keyboard = false;
+                self.uinput_reason = Some(format!("{error:#}"));
+                false
+            }
+        }
+    }
+
     fn ensure_tablet(&mut self, mapping: PenMapping, max_x: i32, max_y: i32) -> bool {
         let needs_recreate = match &self.tablet_key {
             Some(key) => key.mapping != mapping || key.max_x != max_x || key.max_y != max_y,
@@ -321,8 +327,8 @@ impl RealBackend {
                         max_x,
                         max_y,
                     });
-                    self.capabilities.pen = true;
-                    self.capabilities.eraser = true;
+                    self.capabilities.pen = !self.force.blocks_pen();
+                    self.capabilities.eraser = self.capabilities.pen;
                     true
                 }
                 Err(error) => {
@@ -360,6 +366,14 @@ impl InputBackend for RealBackend {
             } else {
                 self.capabilities.touch = false;
             }
+        }
+
+        // One shared keyboard device serves touch modifiers and key messages.
+        if self.uinput_ok
+            && (self.capabilities.keyboard || self.pointer.is_some())
+            && !self.ensure_keyboard()
+        {
+            self.capabilities.keyboard = false;
         }
 
         let mut pen_mapping = None;
@@ -425,11 +439,11 @@ impl InputBackend for RealBackend {
     }
 
     fn modifiers(&mut self, keys: &[Modifier], pressed: bool) -> Result<()> {
-        let pointer = self
-            .pointer
+        let keyboard = self
+            .keyboard
             .as_mut()
             .context("touch modifier backend is unavailable")?;
-        pointer.modifiers(keys, pressed)
+        keyboard.modifiers(keys, pressed)
     }
 
     fn tablet(&mut self, action: &TabletAction) -> Result<()> {
@@ -440,11 +454,34 @@ impl InputBackend for RealBackend {
         tablet.apply(action)
     }
 
+    fn key(&mut self, keycode: u32, phase: KeyPhase, modifiers: &[Modifier]) -> Result<()> {
+        let keyboard = self
+            .keyboard
+            .as_mut()
+            .context("keyboard backend is unavailable")?;
+        keyboard.key_event(keycode, phase, modifiers)
+    }
+
+    fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let pointer = self
+            .pointer
+            .as_mut()
+            .context("touch pointer backend is unavailable")?;
+        pointer.scroll(dx, dy)
+    }
+
     fn release_all(&mut self, _reason: ReleaseReason) -> Result<()> {
         let mut first_error = None;
         if let Some(pointer) = self.pointer.as_mut() {
             if let Err(error) = pointer.release_all() {
                 first_error = Some(error);
+            }
+        }
+        if let Some(keyboard) = self.keyboard.as_mut() {
+            if let Err(error) = keyboard.release_all() {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
             }
         }
         if let Some(tablet) = self.tablet.as_mut() {

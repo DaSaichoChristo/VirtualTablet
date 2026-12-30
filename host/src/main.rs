@@ -31,7 +31,7 @@ use vt_host::state::{self, HostLifecycle, HostLock, HostState, SessionMetrics, S
 #[command(
     name = "vt-host",
     version,
-    about = "Virtual Tablet host (M4: touch/stylus input over the existing video stream)"
+    about = "Virtual Tablet host (M5: keyboard, gestures, and touch/stylus input over the existing video stream)"
 )]
 struct Cli {
     /// ADB executable to use
@@ -132,6 +132,7 @@ enum PalmRejectionChoice {
 enum ForceNoInputChoice {
     Touch,
     Pen,
+    Keyboard,
     All,
 }
 
@@ -140,6 +141,7 @@ impl ForceNoInputChoice {
         match self {
             ForceNoInputChoice::Touch => ForceNoInput::Touch,
             ForceNoInputChoice::Pen => ForceNoInput::Pen,
+            ForceNoInputChoice::Keyboard => ForceNoInput::Keyboard,
             ForceNoInputChoice::All => ForceNoInput::All,
         }
     }
@@ -355,9 +357,13 @@ struct StartArgs {
     #[arg(long, default_value_t = 150)]
     palm_guard_ms: u32,
 
-    /// Deterministic test override: force touch, pen, or all input backends
-    /// unavailable (distinct from --input off; video still streams)
-    #[arg(long, value_enum, value_name = "touch|pen|all")]
+    /// Two-finger scroll deadzone/threshold in logical pixels (0..=10000)
+    #[arg(long, default_value_t = 4, value_name = "PX")]
+    scroll_threshold_px: u32,
+
+    /// Deterministic test override: force touch, pen, keyboard, or all input
+    /// backends unavailable (distinct from --input off; video still streams)
+    #[arg(long, value_enum, value_name = "touch|pen|keyboard|all")]
     force_no_input: Option<ForceNoInputChoice>,
 
     /// Enable extra per-frame/per-NAL tracing on stderr (logs stay concise by default)
@@ -1338,7 +1344,9 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         Some(choice) => choice.into_force(),
         None => match std::env::var("VT_FAKE_NO_INPUT") {
             Ok(value) if !value.is_empty() => ForceNoInput::parse(&value).ok_or_else(|| {
-                anyhow::anyhow!("VT_FAKE_NO_INPUT must be touch, pen, or all (got `{value}`)")
+                anyhow::anyhow!(
+                    "VT_FAKE_NO_INPUT must be touch, pen, keyboard, or all (got `{value}`)"
+                )
             })?,
             _ => ForceNoInput::None,
         },
@@ -1358,6 +1366,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
             PalmRejectionChoice::Off => PalmRejection::Off,
         },
         palm_guard_ms: args.palm_guard_ms as u64,
+        scroll_threshold_px: args.scroll_threshold_px,
         force_no_input,
     };
     input_config.validate()?;
@@ -1437,7 +1446,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
     );
 
     println!(
-        "Virtual Tablet host — M4 touch and stylus input (v{})",
+        "Virtual Tablet host — M5 keyboard, gestures, and touch/stylus input (v{})",
         env!("CARGO_PKG_VERSION")
     );
     println!(

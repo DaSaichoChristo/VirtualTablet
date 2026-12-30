@@ -1,4 +1,4 @@
-//! M4 touch/stylus input subsystem.
+//! M4/M5 touch/stylus/keyboard/gesture input subsystem.
 
 pub mod backend;
 pub mod fake;
@@ -24,13 +24,14 @@ pub use host::{
     log_backend_line, ForceNoInput, InputConfig, InputHost, InputSink, InputSwitch, PalmRejection,
 };
 pub use protocol::{
-    negotiate_input, scale_pressure, scale_tilt, validate_input, InputAvailability, InputGrant,
-    InputMessage, InputPhase, InputRequest, InputTool, Modifier, ValidatedInput, COORDINATE_SPACE,
-    INPUT_VERSION, MAX_CONTACTS_LIMIT,
+    is_valid_evdev_keycode, negotiate_input, scale_pressure, scale_tilt, validate_input,
+    validate_key, InputAvailability, InputGrant, InputMessage, InputPhase, InputRequest, InputTool,
+    KeyMessage, KeyPhase, Modifier, ValidatedInput, ValidatedKey, COORDINATE_SPACE, INPUT_VERSION,
+    MAX_CONTACTS_LIMIT, MAX_EVDEV_KEYCODE,
 };
 pub use pump::{spawn_input_session, InputSession, InputSessionConfig};
 pub use queue::{
-    parse_input_line, raw_is_input_line, InputCounters, InputPipeline, InputRoute,
+    parse_input_line, raw_is_input_line, InputCounters, InputEvent, InputPipeline, InputRoute,
     InputSessionStats, InputSnapshot, ParsedInputLine, RejectLogger, INPUT_QUEUE_CAPACITY,
 };
 pub use router::{InputRouter, PalmPolicy, PalmRejectionMode, RouterContext};

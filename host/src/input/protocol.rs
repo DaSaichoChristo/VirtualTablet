@@ -1,5 +1,5 @@
-//! M4 input protocol types: client `input` messages, capability negotiation,
-//! and pure validation/clamping.
+//! M4/M5 input protocol types: client `input` and `key` messages, capability
+//! negotiation, and pure validation/clamping.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,6 +8,14 @@ pub const INPUT_VERSION: u32 = 1;
 pub const MAX_CONTACTS_LIMIT: u32 = 10;
 pub const DEFAULT_MAX_CONTACTS: u32 = 10;
 pub const COORDINATE_SPACE: &str = "video_content";
+/// Largest Linux evdev keycode (`KEY_MAX`).
+pub const MAX_EVDEV_KEYCODE: u32 = 0x2ff;
+
+/// Valid Linux evdev keycode: `0..=0x2ff` excluding reserved code 0
+/// (`KEY_RESERVED`).
+pub fn is_valid_evdev_keycode(keycode: u32) -> bool {
+    (1..=MAX_EVDEV_KEYCODE).contains(&keycode)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +87,45 @@ pub struct InputMessage {
 }
 
 /// Normalized/validated input event handed to the pure router.
+/// One tablet -> host `key` JSON message (without the `type` tag, which is
+/// carried by `ClientMessage::Key`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyMessage {
+    pub keycode: u32,
+    pub phase: KeyPhase,
+    #[serde(default)]
+    pub modifiers: Vec<String>,
+    #[serde(default)]
+    pub timestamp_us: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyPhase {
+    Down,
+    Up,
+    Repeat,
+}
+
+impl KeyPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyPhase::Down => "down",
+            KeyPhase::Up => "up",
+            KeyPhase::Repeat => "repeat",
+        }
+    }
+}
+
+/// Normalized/validated key event handed to the pure router.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedKey {
+    pub keycode: u32,
+    pub phase: KeyPhase,
+    pub modifiers: Vec<Modifier>,
+    pub timestamp_us: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedInput {
     pub tool: InputTool,
@@ -150,6 +197,8 @@ pub struct InputRequest {
     pub touch: bool,
     #[serde(default)]
     pub pen: bool,
+    #[serde(default)]
+    pub keyboard: bool,
     #[serde(default = "default_max_contacts")]
     pub max_contacts: u32,
 }
@@ -173,6 +222,10 @@ impl InputRequest {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let pen = object.get("pen").and_then(Value::as_bool).unwrap_or(false);
+        let keyboard = object
+            .get("keyboard")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let max_contacts = object
             .get("max_contacts")
             .and_then(Value::as_i64)
@@ -182,6 +235,7 @@ impl InputRequest {
             version: INPUT_VERSION,
             touch,
             pen,
+            keyboard,
             max_contacts,
         })
     }
@@ -194,6 +248,8 @@ pub struct InputGrant {
     pub touch: bool,
     pub pen: bool,
     pub eraser: bool,
+    #[serde(default)]
+    pub keyboard: bool,
     pub max_contacts: u32,
     pub coordinate_space: String,
 }
@@ -208,7 +264,7 @@ impl InputGrant {
     }
 
     pub fn any_enabled(&self) -> bool {
-        self.touch || self.pen || self.eraser
+        self.touch || self.pen || self.eraser || self.keyboard
     }
 }
 
@@ -218,6 +274,7 @@ pub struct InputAvailability {
     pub touch: bool,
     pub pen: bool,
     pub eraser: bool,
+    pub keyboard: bool,
     pub max_contacts: u32,
 }
 
@@ -227,6 +284,7 @@ impl InputAvailability {
             touch: false,
             pen: false,
             eraser: false,
+            keyboard: false,
             max_contacts: MAX_CONTACTS_LIMIT,
         }
     }
@@ -236,6 +294,7 @@ impl InputAvailability {
             touch: true,
             pen: true,
             eraser: true,
+            keyboard: true,
             max_contacts: MAX_CONTACTS_LIMIT,
         }
     }
@@ -260,7 +319,8 @@ pub fn negotiate_input(
     let touch = request.touch && available.touch;
     let pen = request.pen && available.pen;
     let eraser = pen && available.eraser;
-    if !touch && !pen {
+    let keyboard = request.keyboard && available.keyboard;
+    if !touch && !pen && !keyboard {
         return None;
     }
     Some(InputGrant {
@@ -268,6 +328,7 @@ pub fn negotiate_input(
         touch,
         pen,
         eraser,
+        keyboard,
         max_contacts,
         coordinate_space: COORDINATE_SPACE.to_string(),
     })
@@ -345,6 +406,35 @@ pub fn validate_input(
     })
 }
 
+/// Validate a key message against the granted capability and keycode range.
+pub fn validate_key(
+    message: &KeyMessage,
+    grant: &InputGrant,
+) -> Result<ValidatedKey, InputRejection> {
+    if !grant.keyboard {
+        return Err(InputRejection::new("keyboard not granted"));
+    }
+    if !is_valid_evdev_keycode(message.keycode) {
+        return Err(InputRejection::new(format!(
+            "invalid evdev keycode {}",
+            message.keycode
+        )));
+    }
+    let mut modifiers: Vec<Modifier> = message
+        .modifiers
+        .iter()
+        .filter_map(|name| Modifier::parse(name.as_str()))
+        .collect();
+    modifiers.sort();
+    modifiers.dedup();
+    Ok(ValidatedKey {
+        keycode: message.keycode,
+        phase: message.phase,
+        modifiers,
+        timestamp_us: message.timestamp_us,
+    })
+}
+
 /// Scaling helpers pinned by the M4 contract.
 pub fn scale_pressure(pressure: f64) -> u32 {
     let clamped = if pressure.is_finite() {
@@ -374,6 +464,7 @@ mod tests {
             touch: true,
             pen: true,
             eraser: true,
+            keyboard: true,
             max_contacts: 10,
             coordinate_space: COORDINATE_SPACE.to_string(),
         }
@@ -398,10 +489,11 @@ mod tests {
             version: 1,
             touch: true,
             pen: true,
+            keyboard: true,
             max_contacts: 10,
         };
         let grant = negotiate_input(Some(&req), &avail, true).unwrap();
-        assert!(grant.touch && grant.pen && grant.eraser);
+        assert!(grant.touch && grant.pen && grant.eraser && grant.keyboard);
         assert_eq!(grant.max_contacts, 10);
         assert_eq!(grant.coordinate_space, "video_content");
 
@@ -432,6 +524,7 @@ mod tests {
         let grant = negotiate_input(Some(&req), &avail, true).unwrap();
         assert!(grant.touch);
         assert!(!grant.pen && !grant.eraser);
+        assert!(grant.keyboard);
 
         req.touch = false;
         req.pen = true;
@@ -439,9 +532,50 @@ mod tests {
             touch: false,
             pen: false,
             eraser: false,
+            keyboard: false,
             max_contacts: 10,
         };
         assert!(negotiate_input(Some(&req), &partial, true).is_none());
+
+        // Keyboard-only request is grantable when the backend supports it.
+        req.touch = false;
+        req.pen = false;
+        req.keyboard = true;
+        let grant = negotiate_input(Some(&req), &avail, true).unwrap();
+        assert!(!grant.touch && !grant.pen && grant.keyboard);
+        let no_keyboard = InputAvailability {
+            keyboard: false,
+            ..avail
+        };
+        assert!(negotiate_input(Some(&req), &no_keyboard, true).is_none());
+        req.touch = true;
+        let grant = negotiate_input(Some(&req), &no_keyboard, true).unwrap();
+        assert!(grant.touch && !grant.keyboard);
+
+        // Keyboard is granted whenever the keyboard backend is available,
+        // even when touch/pen/eraser are all unavailable. The grant (and thus
+        // stream_start.input) is only omitted when no capability is granted.
+        let keyboard_only = InputAvailability {
+            touch: false,
+            pen: false,
+            eraser: false,
+            keyboard: true,
+            max_contacts: 10,
+        };
+        let all_tools_request = InputRequest {
+            version: 1,
+            touch: true,
+            pen: true,
+            keyboard: true,
+            max_contacts: 10,
+        };
+        let grant = negotiate_input(Some(&all_tools_request), &keyboard_only, true).unwrap();
+        assert!(!grant.touch && !grant.pen && !grant.eraser && grant.keyboard);
+        assert!(grant.any_enabled());
+        assert!(negotiate_input(Some(&all_tools_request), &keyboard_only, false).is_none());
+        assert!(
+            negotiate_input(Some(&all_tools_request), &InputAvailability::none(), true).is_none()
+        );
     }
 
     #[test]
@@ -499,12 +633,68 @@ mod tests {
     }
 
     #[test]
+    fn key_validation_checks_evdev_range_and_grant() {
+        let grant = full_grant();
+        let down = KeyMessage {
+            keycode: 30,
+            phase: KeyPhase::Down,
+            modifiers: vec![
+                "shift".to_string(),
+                "shift".to_string(),
+                "bogus".to_string(),
+                "ctrl".to_string(),
+            ],
+            timestamp_us: 123,
+        };
+        let valid = validate_key(&down, &grant).unwrap();
+        assert_eq!(valid.keycode, 30);
+        assert_eq!(valid.phase, KeyPhase::Down);
+        assert_eq!(valid.modifiers, vec![Modifier::Shift, Modifier::Ctrl]);
+        assert_eq!(valid.timestamp_us, 123);
+
+        assert!(validate_key(
+            &KeyMessage {
+                keycode: 0,
+                ..down.clone()
+            },
+            &grant
+        )
+        .is_err());
+        assert!(validate_key(
+            &KeyMessage {
+                keycode: MAX_EVDEV_KEYCODE + 1,
+                ..down.clone()
+            },
+            &grant
+        )
+        .is_err());
+        assert!(validate_key(
+            &KeyMessage {
+                keycode: MAX_EVDEV_KEYCODE,
+                ..down.clone()
+            },
+            &grant
+        )
+        .is_ok());
+        let no_keyboard = InputGrant {
+            keyboard: false,
+            ..grant
+        };
+        assert!(validate_key(&down, &no_keyboard).is_err());
+    }
+
+    #[test]
     fn lenient_request_parsing() {
-        let value: Value =
-            serde_json::from_str(r#"{"version":1,"touch":true,"pen":true,"max_contacts":99}"#)
-                .unwrap();
+        let value: Value = serde_json::from_str(
+            r#"{"version":1,"touch":true,"pen":true,"keyboard":true,"max_contacts":99}"#,
+        )
+        .unwrap();
         let req = InputRequest::parse_lenient(&value).unwrap();
         assert_eq!(req.max_contacts, 10);
+        assert!(req.keyboard);
+        let value: Value = serde_json::from_str(r#"{"version":1,"touch":true}"#).unwrap();
+        let req = InputRequest::parse_lenient(&value).unwrap();
+        assert!(!req.keyboard);
         let value: Value = serde_json::from_str(r#"{"version":2,"touch":true}"#).unwrap();
         assert!(InputRequest::parse_lenient(&value).is_none());
         let value: Value = serde_json::from_str(r#"{"touch":true}"#).unwrap();

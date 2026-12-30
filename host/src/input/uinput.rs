@@ -2,7 +2,7 @@
 
 use crate::input::backend::{PointerButton, TabletAction};
 use crate::input::geometry::PenMapping;
-use crate::input::protocol::{InputPhase, InputTool, Modifier};
+use crate::input::protocol::{InputPhase, InputTool, KeyPhase, Modifier, MAX_EVDEV_KEYCODE};
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
@@ -19,6 +19,8 @@ const SYN_REPORT: u16 = 0;
 
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
+const REL_HWHEEL: u16 = 0x06;
+const REL_WHEEL: u16 = 0x08;
 
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
@@ -260,9 +262,14 @@ fn set_propbit(fd: i32, prop: u16) -> Result<()> {
     ioctl_int(fd, UI_SET_PROPBIT, prop as u32)
 }
 
+/// Pixels of scroll travel that produce one `REL_WHEEL`/`REL_HWHEEL` notch.
+const SCROLL_PIXELS_PER_TICK: f64 = 32.0;
+
 pub struct UinputMouse {
     device: UinputDevice,
     left_pressed: bool,
+    scroll_rem_x: f64,
+    scroll_rem_y: f64,
 }
 
 impl UinputMouse {
@@ -273,14 +280,17 @@ impl UinputMouse {
             set_evbit(fd, EV_KEY)?;
             set_evbit(fd, EV_REL)?;
             set_keybit(fd, BTN_LEFT)?;
-            set_relbit(fd, REL_X)?;
-            set_relbit(fd, REL_Y)?;
+            for axis in [REL_X, REL_Y, REL_WHEEL, REL_HWHEEL] {
+                set_relbit(fd, axis)?;
+            }
             Ok(())
         })
         .context("failed to create virtual pointer device")?;
         Ok(Self {
             device,
             left_pressed: false,
+            scroll_rem_x: 0.0,
+            scroll_rem_y: 0.0,
         })
     }
 
@@ -295,7 +305,31 @@ impl UinputMouse {
         Ok(())
     }
 
+    /// Convert logical-pixel scroll deltas into `REL_WHEEL`/`REL_HWHEEL`
+    /// notches, carrying sub-notch remainders until the next event.
+    pub fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+        self.scroll_rem_x += dx as f64;
+        self.scroll_rem_y += dy as f64;
+        let wheel_x = (self.scroll_rem_x / SCROLL_PIXELS_PER_TICK).trunc() as i32;
+        let wheel_y = (self.scroll_rem_y / SCROLL_PIXELS_PER_TICK).trunc() as i32;
+        if wheel_x == 0 && wheel_y == 0 {
+            return Ok(());
+        }
+        self.scroll_rem_x -= wheel_x as f64 * SCROLL_PIXELS_PER_TICK;
+        self.scroll_rem_y -= wheel_y as f64 * SCROLL_PIXELS_PER_TICK;
+        let mut events = Vec::with_capacity(2);
+        if wheel_x != 0 {
+            events.push((EV_REL, REL_HWHEEL, wheel_x));
+        }
+        if wheel_y != 0 {
+            events.push((EV_REL, REL_WHEEL, wheel_y));
+        }
+        self.device.emit_group(&events)
+    }
+
     pub fn release_all(&mut self) -> Result<()> {
+        self.scroll_rem_x = 0.0;
+        self.scroll_rem_y = 0.0;
         if self.left_pressed {
             self.device.emit_group(&[(EV_KEY, BTN_LEFT, 0)])?;
             self.left_pressed = false;
@@ -321,7 +355,8 @@ fn modifier_key(key: Modifier) -> u16 {
 
 pub struct UinputKeyboard {
     device: UinputDevice,
-    pressed: BTreeSet<u16>,
+    /// Press order is retained so release_all emits key-ups in reverse order.
+    pressed: Vec<u16>,
 }
 
 impl UinputKeyboard {
@@ -330,7 +365,8 @@ impl UinputKeyboard {
             let fd = file.as_raw_fd();
             set_evbit(fd, EV_SYN)?;
             set_evbit(fd, EV_KEY)?;
-            for key in [KEY_LEFTSHIFT, KEY_LEFTCTRL, KEY_LEFTALT, KEY_LEFTMETA] {
+            // Full EV_KEY map: all valid evdev keycodes up to KEY_MAX.
+            for key in 1..=MAX_EVDEV_KEYCODE as u16 {
                 set_keybit(fd, key)?;
             }
             Ok(())
@@ -338,8 +374,75 @@ impl UinputKeyboard {
         .context("failed to create virtual keyboard device")?;
         Ok(Self {
             device,
-            pressed: BTreeSet::new(),
+            pressed: Vec::new(),
         })
+    }
+
+    fn press(&mut self, code: u16) {
+        if !self.pressed.contains(&code) {
+            self.pressed.push(code);
+        }
+    }
+
+    fn release(&mut self, code: u16) {
+        if let Some(index) = self.pressed.iter().position(|pressed| *pressed == code) {
+            self.pressed.remove(index);
+        }
+    }
+
+    /// Inject one keyboard event, applying modifier deltas before the key
+    /// itself. All changes are delivered as one SYN_REPORT group.
+    pub fn key_event(
+        &mut self,
+        keycode: u32,
+        phase: KeyPhase,
+        modifiers: &[Modifier],
+    ) -> Result<()> {
+        if keycode == 0 || keycode > MAX_EVDEV_KEYCODE {
+            bail!("invalid evdev keycode {keycode}");
+        }
+        let keycode = keycode as u16;
+        let desired: BTreeSet<u16> = modifiers.iter().map(|key| modifier_key(*key)).collect();
+        let current: BTreeSet<u16> = Modifier::ALL
+            .iter()
+            .map(|key| modifier_key(*key))
+            .filter(|code| self.pressed.contains(code))
+            .collect();
+        let mut events = Vec::new();
+        // Release removed modifiers in reverse order of their press order.
+        let removed: Vec<u16> = self
+            .pressed
+            .iter()
+            .rev()
+            .copied()
+            .filter(|code| current.contains(code) && !desired.contains(code))
+            .collect();
+        for code in removed {
+            events.push((EV_KEY, code, 0));
+            self.release(code);
+        }
+        // Press newly active modifiers in canonical order.
+        for modifier in Modifier::ALL {
+            let code = modifier_key(modifier);
+            if desired.contains(&code) && !current.contains(&code) {
+                events.push((EV_KEY, code, 1));
+                self.press(code);
+            }
+        }
+        match phase {
+            KeyPhase::Down => {
+                events.push((EV_KEY, keycode, 1));
+                self.press(keycode);
+            }
+            KeyPhase::Up => {
+                events.push((EV_KEY, keycode, 0));
+                self.release(keycode);
+            }
+            KeyPhase::Repeat => {
+                events.push((EV_KEY, keycode, 2));
+            }
+        }
+        self.device.emit_group(&events)
     }
 
     pub fn modifiers(&mut self, keys: &[Modifier], pressed: bool) -> Result<()> {
@@ -351,9 +454,9 @@ impl UinputKeyboard {
             let code = modifier_key(*key);
             events.push((EV_KEY, code, i32::from(pressed)));
             if pressed {
-                self.pressed.insert(code);
+                self.press(code);
             } else {
-                self.pressed.remove(&code);
+                self.release(code);
             }
         }
         self.device.emit_group(&events)
@@ -363,8 +466,12 @@ impl UinputKeyboard {
         if self.pressed.is_empty() {
             return Ok(());
         }
-        let keys: Vec<u16> = self.pressed.iter().copied().collect();
-        let events: Vec<(u16, u16, i32)> = keys.into_iter().map(|code| (EV_KEY, code, 0)).collect();
+        let events: Vec<(u16, u16, i32)> = self
+            .pressed
+            .iter()
+            .rev()
+            .map(|code| (EV_KEY, *code, 0))
+            .collect();
         self.device.emit_group(&events)?;
         self.pressed.clear();
         Ok(())

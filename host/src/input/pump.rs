@@ -4,7 +4,9 @@ use crate::input::backend::{BackendAction, InputBackend, ReleaseReason};
 use crate::input::geometry::{InputGeometry, PenMapping};
 use crate::input::host::{InputConfig, InputHost, PalmRejection};
 use crate::input::protocol::InputGrant;
-use crate::input::queue::{InputPipeline, InputRoute, InputSnapshot, QueuedInput, RejectLogger};
+use crate::input::queue::{
+    InputEvent, InputPipeline, InputRoute, InputSnapshot, QueuedInput, RejectLogger,
+};
 use crate::input::router::{InputRouter, PalmPolicy, PalmRejectionMode, RouterContext};
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +76,7 @@ pub fn spawn_input_session(cfg: InputSessionConfig<'_>) -> Result<InputSession> 
         grant: cfg.grant.clone(),
         palm,
         pen_mapping: cfg.pen_mapping,
+        scroll_threshold_px: cfg.config.scroll_threshold_px,
     };
     let host = cfg.host.clone();
     let pipeline = cfg.pipeline;
@@ -139,7 +142,10 @@ fn input_thread_main(
             .saturating_duration_since(epoch)
             .as_millis() as u64;
         let before = router.counters();
-        let actions = router.handle(now_ms, queued.input);
+        let actions = match queued.event {
+            InputEvent::Input(input) => router.handle(now_ms, input),
+            InputEvent::Key(key) => router.handle_key(key),
+        };
         let after = router.counters();
         stats.record_router_delta(before, after);
         execute_actions(&mut **backend, &actions, &logger);
@@ -173,6 +179,12 @@ fn execute_actions(
             }
             BackendAction::Modifiers { keys, pressed } => backend.modifiers(keys, *pressed),
             BackendAction::Tablet(tablet) => backend.tablet(tablet),
+            BackendAction::Key {
+                keycode,
+                phase,
+                modifiers,
+            } => backend.key(*keycode, *phase, modifiers),
+            BackendAction::Scroll { dx, dy } => backend.scroll(*dx, *dy),
             BackendAction::ReleaseAll { reason } => backend.release_all(*reason),
         };
         if let Err(error) = result {
@@ -182,6 +194,9 @@ fn execute_actions(
 }
 
 /// Helper used by server tests or diagnostics to inspect a queued event.
-pub fn queued_phase(queued: &QueuedInput) -> crate::input::protocol::InputPhase {
-    queued.input.phase
+pub fn queued_phase(queued: &QueuedInput) -> Option<crate::input::protocol::InputPhase> {
+    match &queued.event {
+        InputEvent::Input(input) => Some(input.phase),
+        InputEvent::Key(_) => None,
+    }
 }

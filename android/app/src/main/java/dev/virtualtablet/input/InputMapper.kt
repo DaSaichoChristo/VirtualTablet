@@ -15,10 +15,17 @@ data class InputGrant(
     val pen: Boolean,
     val eraser: Boolean,
     val maxContacts: Int,
-    val coordinateSpace: String = "video_content"
+    val coordinateSpace: String = "video_content",
+    val keyboard: Boolean = false
 ) {
     val hasAnyTool: Boolean
         get() = coordinateSpace == "video_content" && maxContacts >= 1 && (touch || pen)
+
+    val hasKeyboard: Boolean
+        get() = keyboard
+
+    val hasAnyInput: Boolean
+        get() = hasAnyTool || keyboard
 
     fun allows(tool: String): Boolean = when (tool) {
         InputMapper.TOOL_TOUCH -> touch
@@ -31,6 +38,7 @@ data class InputGrant(
         append("touch=").append(if (touch) "on" else "off")
         append(" pen=").append(if (pen) "on" else "off")
         append(" eraser=").append(if (eraser && pen) "on" else "off")
+        append(" keyboard=").append(if (keyboard) "on" else "off")
         append(" space=").append(coordinateSpace)
     }
 }
