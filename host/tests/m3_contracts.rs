@@ -352,7 +352,9 @@ fn fixed_mode_no_adb_streams_requested_mode_and_writes_stats() {
     assert!(log.contains("mode: no-adb test-pattern"), "log:\n{log}");
     assert!(read_optional(&tmp.path.join("hypr.log")).is_empty());
     assert!(read_optional(&tmp.path.join("adb.log")).is_empty());
-    assert!(!state::state_path(&runtime).exists());
+    let stopped_state = state::read_state(&runtime).unwrap().unwrap();
+    assert!(stopped_state.stopped);
+    assert!(stopped_state.output.is_none());
 
     let stats = read_optional(&stats_path);
     let records: Vec<serde_json::Value> = stats
@@ -441,6 +443,7 @@ fn auto_mode_live_no_adb_recreates_output_only_between_sessions() {
     let initial_state: HostState =
         serde_json::from_slice(&fs::read(&state_file).expect("state file")).unwrap();
     let initial_output = initial_state.output.clone().unwrap();
+    assert_eq!(initial_output, "vt-tablet");
     assert_eq!(initial_state.mode.as_deref(), Some("1920x1200@60"));
 
     // Session 1: tablet reports 1280x800@60/90; target 60 picks 60.
@@ -473,7 +476,7 @@ fn auto_mode_live_no_adb_recreates_output_only_between_sessions() {
     let state_after_first: HostState =
         serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
     let first_recreated_output = state_after_first.output.clone().unwrap();
-    assert_ne!(first_recreated_output, initial_output);
+    assert_eq!(first_recreated_output, initial_output);
     assert_eq!(state_after_first.mode.as_deref(), Some("1280x800@60"));
     drop(stream1);
     assert!(
@@ -515,7 +518,7 @@ fn auto_mode_live_no_adb_recreates_output_only_between_sessions() {
     let state_after_second: HostState =
         serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
     let final_output = state_after_second.output.clone().unwrap();
-    assert_ne!(final_output, first_recreated_output);
+    assert_eq!(final_output, first_recreated_output);
     drop(stream2);
 
     let log = read_optional(&log_path);
@@ -585,7 +588,9 @@ fn auto_mode_live_no_adb_recreates_output_only_between_sessions() {
     assert!(!hypr_log.contains("DP-2"));
 
     stop_with_sigint(&mut child, &log_path);
-    assert!(!state::state_path(&runtime).exists(), "state left behind");
+    let stopped_state = state::read_state(&runtime).unwrap().unwrap();
+    assert!(stopped_state.stopped, "stopped state should be saved");
+    assert_eq!(stopped_state.output.as_deref(), Some("vt-tablet"));
     assert!(
         !tmp.path.join("created").exists(),
         "fake output was not removed"
@@ -666,8 +671,10 @@ fn scale_flag_configures_output_state_geometry_and_keeps_stream_size() {
     let state: HostState = serde_json::from_slice(&fs::read(state::state_path(&runtime)).unwrap())
         .expect("valid state json");
     assert_eq!(state.scale, 1.5);
+    assert_eq!(state.position, "auto");
     assert_eq!(state.mode.as_deref(), Some("1920x1200@60"));
     let output = state.output.clone().unwrap();
+    assert_eq!(output, "vt-tablet");
     let hypr_log = read_optional(&tmp.path.join("hypr.log"));
     assert!(
         hypr_log.contains("scale = 1.5"),
@@ -733,8 +740,11 @@ fn scale_flag_configures_output_state_geometry_and_keeps_stream_size() {
     assert_eq!(status.status.code(), Some(3));
     let status_out = String::from_utf8_lossy(&status.stdout);
     assert!(status_out.contains("status: stopped"), "{status_out}");
-    assert!(status_out.contains("scale=-"), "{status_out}");
-    assert!(!state::state_path(&runtime).exists());
+    assert!(status_out.contains("output=vt-tablet"), "{status_out}");
+    assert!(status_out.contains("scale=1.5"), "{status_out}");
+    let saved = state::read_state(&runtime).unwrap().unwrap();
+    assert!(saved.stopped);
+    assert_eq!(saved.scale, 1.5);
 }
 
 #[test]
@@ -1402,7 +1412,8 @@ fn stop_cli_force_stops_app_and_preserves_unrelated_reverse_mapping() {
         !reverse.contains(&format!("tcp:{port} tcp:{port}")),
         "own mapping left behind:\n{reverse}"
     );
-    assert!(!state::state_path(&runtime).exists());
+    let saved = state::read_state(&runtime).unwrap().unwrap();
+    assert!(saved.stopped);
 }
 
 #[test]

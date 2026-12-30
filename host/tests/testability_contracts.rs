@@ -142,12 +142,14 @@ fn valid_state(pid: u32, output: Option<String>) -> HostState {
         output,
         mode: Some("1920x1200@60".to_string()),
         scale: 1.0,
+        position: "auto".to_string(),
         port: 41234,
         serial: Some("SERIAL".to_string()),
         started_at: 1_700_000_000,
         source: "hyprland".to_string(),
         output_created: true,
         tunnel_added: true,
+        stopped: false,
         session: None,
     }
 }
@@ -158,11 +160,13 @@ fn stale_recovery_removes_only_the_flagged_exact_output_and_tunnel() {
     let hyprctl = stateful_fake_hyprctl(&tmp.path);
     let adb = fake_adb(&tmp.path);
     let pid = 2_000_000_000u32; // deliberately not a live local pid
-    let output = format!("vt-{pid}-deadbeef");
+    let output = "vt-tablet".to_string();
     fs::write(tmp.path.join("created"), format!("{output}\n")).unwrap();
     let mut state = valid_state(pid, Some(output.clone()));
     state.output_created = true;
     state.tunnel_added = true;
+    state.scale = 1.5;
+    state.position = "1920x0".to_string();
     write_state_atomic(&tmp.path, &state).unwrap();
 
     let recovered = recover_stale(
@@ -173,7 +177,13 @@ fn stale_recovery_removes_only_the_flagged_exact_output_and_tunnel() {
     .unwrap()
     .expect("stale state should be recovered");
     assert_eq!(recovered.pid, pid);
-    assert!(!state::state_path(&tmp.path).exists());
+    let saved = state::read_state(&tmp.path)
+        .unwrap()
+        .expect("stopped saved state remains after stale recovery");
+    assert!(saved.stopped);
+    assert!(!saved.output_created);
+    assert!(!saved.tunnel_added);
+    assert_eq!(saved.output.as_deref(), Some(output.as_str()));
 
     let hypr_log = read_optional(&tmp.path.join("hypr.log"));
     assert!(
@@ -202,7 +212,7 @@ fn stale_recovery_honours_phase_flags() {
     let hyprctl = stateful_fake_hyprctl(&tmp.path);
     let adb = fake_adb(&tmp.path);
     let pid = 2_000_000_000u32;
-    let output = format!("vt-{pid}-deadbeef");
+    let output = "vt-tablet".to_string();
     fs::write(tmp.path.join("created"), format!("{output}\n")).unwrap();
     let mut state = valid_state(pid, Some(output));
     state.output_created = false;
@@ -220,7 +230,8 @@ fn stale_recovery_honours_phase_flags() {
     assert!(!hypr_log.contains("output remove"), "hypr log:\n{hypr_log}");
     let adb_log = read_optional(&tmp.path.join("adb.log"));
     assert!(!adb_log.contains("--remove"), "adb log:\n{adb_log}");
-    assert!(!state::state_path(&tmp.path).exists());
+    let saved = state::read_state(&tmp.path).unwrap().unwrap();
+    assert!(saved.stopped);
 }
 
 #[test]
@@ -228,12 +239,17 @@ fn stale_recovery_refuses_foreign_state_without_calling_tools() {
     let tmp = TempDir::new("foreign");
     let hyprctl = stateful_fake_hyprctl(&tmp.path);
     let adb = fake_adb(&tmp.path);
-    for foreign_output in ["DP-2", "vt-m0", "vt-1234", "vt-1234-ABCDEF12"] {
-        let mut state = valid_state(1234, Some(foreign_output.to_string()));
-        // Make pid match the name for the vt-1234 case so only format fails.
-        if foreign_output == "vt-1234" || foreign_output == "vt-1234-ABCDEF12" {
-            state.pid = 1234;
-        }
+    for foreign_output in [
+        "DP-2",
+        "DP-3",
+        "DP-5",
+        "HDMI-A-1",
+        "eDP-1",
+        "vt tablet",
+        "vt-tablet/evil",
+        "vt-tablet;rm",
+    ] {
+        let state = valid_state(1234, Some(foreign_output.to_string()));
         write_state_atomic(&tmp.path, &state).unwrap();
         let result = recover_stale(
             &tmp.path,
@@ -436,11 +452,9 @@ fn start_no_adb_live_transactional_lifecycle_and_second_start_refusal() {
     assert_eq!(state.scale, 1.0);
     assert_eq!(state.pid_start_ticks, proc_start_ticks(state.pid).unwrap());
     assert_eq!(state.boot_id, boot_id().unwrap());
-    assert!(state
-        .output
-        .as_ref()
-        .unwrap()
-        .starts_with(&format!("vt-{}-", state.pid)));
+    assert_eq!(state.output.as_deref(), Some("vt-tablet"));
+    assert_eq!(state.position, "auto");
+    assert!(!state.stopped);
     assert!(state.mode.as_deref() == Some("1920x1200@60"));
 
     let output = state.output.clone().unwrap();
@@ -522,7 +536,11 @@ fn start_no_adb_live_transactional_lifecycle_and_second_start_refusal() {
         started.elapsed()
     );
     assert_eq!(exit.code(), Some(0), "log:\n{}", read_optional(&log_path));
-    assert!(!state::state_path(&runtime).exists());
+    let saved = state::read_state(&runtime)
+        .unwrap()
+        .expect("stopped state with saved display prefs");
+    assert!(saved.stopped);
+    assert_eq!(saved.output.as_deref(), Some("vt-tablet"));
     assert!(!tmp.path.join("created").exists());
     let hypr_log = read_optional(&tmp.path.join("hypr.log"));
     assert!(
@@ -616,10 +634,10 @@ fn signals_int_term_hup_exit_zero_and_clean_up_idle_live_host() {
             "{name} hypr log:\n{}",
             read_optional(&tmp.path.join("hypr.log"))
         );
-        assert!(
-            !state::state_path(&runtime).exists(),
-            "{name} state left behind"
-        );
+        let saved = state::read_state(&runtime)
+            .unwrap()
+            .expect("{name} saved stopped state missing");
+        assert!(saved.stopped, "{name} state should be stopped");
         assert!(
             !tmp.path.join("created").exists(),
             "{name} output left behind"
@@ -670,7 +688,10 @@ fn test_pattern_no_adb_start_has_no_hyprland_or_adb_side_effects() {
     }
     let exit = wait_child(&mut child, Duration::from_secs(5));
     assert_eq!(exit.code(), Some(0));
-    assert!(!state::state_path(&runtime).exists());
+    let saved = state::read_state(&runtime).unwrap().unwrap();
+    assert!(saved.stopped);
+    assert!(saved.output.is_none());
+    assert_eq!(saved.source, "test-pattern");
     assert!(read_optional(&tmp.path.join("hypr.log")).is_empty());
     assert!(read_optional(&tmp.path.join("adb.log")).is_empty());
 }
@@ -803,7 +824,8 @@ fn stop_running_host_exits_zero_and_cleans_up_idempotently() {
     assert!(started.elapsed() <= Duration::from_secs(5));
     let exit = wait_child(&mut child, Duration::from_secs(5));
     assert_eq!(exit.code(), Some(0));
-    assert!(!state::state_path(&runtime).exists());
+    let saved = state::read_state(&runtime).unwrap().unwrap();
+    assert!(saved.stopped);
     assert!(!tmp.path.join("created").exists());
     assert!(read_optional(&tmp.path.join("hypr.log")).contains(&format!("output remove {output}")));
     assert!(read_optional(&tmp.path.join("adb.log")).is_empty());
@@ -901,13 +923,14 @@ fn sigkill_leaves_stale_status_and_next_start_recovers_exactly_old_output() {
     let new_state: HostState =
         serde_json::from_slice(&fs::read(state::state_path(&runtime)).unwrap()).unwrap();
     let new_output = new_state.output.clone().unwrap();
-    assert_ne!(new_output, old_output);
+    assert_eq!(new_output, old_output);
+    assert_eq!(new_output, "vt-tablet");
     let hypr_log = read_optional(&tmp.path.join("hypr.log"));
     let remove_pos = hypr_log
         .find(&format!("output remove {old_output}"))
         .expect("old output removal logged");
     let create_new_pos = hypr_log
-        .find(&format!("output create headless {new_output}"))
+        .rfind(&format!("output create headless {new_output}"))
         .expect("new output creation logged");
     assert!(remove_pos < create_new_pos, "hypr log:\n{hypr_log}");
     assert_eq!(
@@ -922,7 +945,9 @@ fn sigkill_leaves_stale_status_and_next_start_recovers_exactly_old_output() {
     assert_eq!(stop.status.code(), Some(0));
     let exit2 = wait_child(&mut child2, Duration::from_secs(5));
     assert_eq!(exit2.code(), Some(0));
-    assert!(!state::state_path(&runtime).exists());
+    let saved = state::read_state(&runtime).unwrap().unwrap();
+    assert!(saved.stopped);
+    assert_eq!(saved.output.as_deref(), Some(old_output.as_str()));
     assert!(!tmp.path.join("created").exists());
 }
 
