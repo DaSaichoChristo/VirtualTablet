@@ -11,8 +11,8 @@ android {
         applicationId = "dev.virtualtablet"
         minSdk = 30
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0-m4"
+        versionCode = 5
+        versionName = "0.5.0-m5"
     }
 
     buildTypes {
@@ -29,4 +29,8 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

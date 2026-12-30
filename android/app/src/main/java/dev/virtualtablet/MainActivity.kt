@@ -11,12 +11,14 @@ import android.os.Looper
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import dev.virtualtablet.input.InputController
@@ -218,6 +220,29 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         controller.hide(WindowInsets.Type.systemBars())
         controller.systemBarsBehavior =
             WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    /**
+     * M5 hardware keyboard capture: translate mapped hardware keys to evdev and
+     * enqueue them through InputController. Unmapped/system keys fall through
+     * to the platform. A captured hardware key never opens the soft keyboard.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::inputController.isInitialized && inputController.onKeyEvent(event)) {
+            suppressSoftKeyboard()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun suppressSoftKeyboard() {
+        try {
+            val imm = getSystemService(InputMethodManager::class.java) ?: return
+            if (imm.isAcceptingText) {
+                imm.hideSoftInputFromWindow(surfaceView.windowToken, 0)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

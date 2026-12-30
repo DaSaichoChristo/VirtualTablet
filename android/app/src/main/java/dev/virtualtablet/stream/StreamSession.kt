@@ -417,6 +417,7 @@ class StreamSession(
                     .put("touch", true)
                     .put("pen", true)
                     .put("max_contacts", 10)
+                    .put("keyboard", true)
             )
     }
 
@@ -428,7 +429,8 @@ class StreamSession(
         val touch = input.optBoolean("touch", false)
         val pen = input.optBoolean("pen", false)
         val eraser = pen && input.optBoolean("eraser", false)
-        if (!touch && !pen) return null
+        val keyboard = input.optBoolean("keyboard", false)
+        if (!touch && !pen && !keyboard) return null
         val maxContacts = input.optInt("max_contacts", 10).coerceIn(1, 10)
         return InputGrant(
             version = 1,
@@ -436,7 +438,8 @@ class StreamSession(
             pen = pen,
             eraser = eraser,
             maxContacts = maxContacts,
-            coordinateSpace = coordinateSpace
+            coordinateSpace = coordinateSpace,
+            keyboard = keyboard
         )
     }
 

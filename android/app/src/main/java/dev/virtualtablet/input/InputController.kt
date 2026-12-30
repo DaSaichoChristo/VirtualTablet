@@ -1,13 +1,16 @@
 package dev.virtualtablet.input
 
+import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import java.util.Locale
 
 /**
- * MainActivity-owned coordinator for M4 input. Lives outside StreamSession and
- * the decoder: it tracks session/grant/resume/view geometry, owns the capture
- * listener and the sender thread, and logs lifecycle transitions under VTInput.
+ * MainActivity-owned coordinator for M4/M5 input. Lives outside StreamSession
+ * and the decoder: it tracks session/grant/resume/view geometry, owns the
+ * capture listener, the hardware-keyboard path and the sender thread, and logs
+ * lifecycle transitions under VTInput.
  */
 class InputController(private val view: View) {
     private val sender = InputSender()
@@ -21,6 +24,10 @@ class InputController(private val view: View) {
     private var writer: ConnectionWriter? = null
     private var contentRect: ContentRect? = null
     private var enabled = false
+    private var keyboardEnabled = false
+    private var senderEnabled = false
+    // evdev keycode -> modifiers sampled on its most recent down/repeat.
+    private val pressedKeys = LinkedHashMap<Int, List<String>>()
 
     init {
         view.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
@@ -48,6 +55,7 @@ class InputController(private val view: View) {
         sender.attachWriter(connectionWriter)
         grant = null
         capture.setGrant(null)
+        pressedKeys.clear()
         streamActive = false
         streamWidth = 0
         streamHeight = 0
@@ -104,9 +112,44 @@ class InputController(private val view: View) {
         refreshGeometry("surface_changed")
     }
 
+    /**
+     * Capture a hardware key event (M5). Returns true when the event was
+     * translated and enqueued (or intentionally consumed while the keyboard
+     * grant is active); false lets the system handle it. Unmapped keycodes
+     * (system keys, unknown keys) always fall through.
+     */
+    fun onKeyEvent(event: KeyEvent): Boolean {
+        if (!keyboardEnabled) return false
+        val evdev = KeyMapper.mapKeyCode(event.keyCode)
+        if (evdev == KeyMapper.EVDEV_NONE) return false
+        val phase = KeyMapper.phaseForAction(event.action, event.repeatCount) ?: return false
+        val modifiers = KeyMapper.modifiersFromMetaState(event.metaState)
+        val timestampUs = InputMapper.timestampUs(
+            event.eventTime,
+            SystemClock.uptimeMillis(),
+            SystemClock.elapsedRealtimeNanos() / 1000L
+        )
+        val accepted = sender.offerKey(
+            KeyInputEvent(
+                keycode = evdev,
+                phase = phase,
+                modifiers = modifiers,
+                timestampUs = timestampUs
+            )
+        )
+        if (accepted) {
+            when (phase) {
+                KeyMapper.PHASE_DOWN, KeyMapper.PHASE_REPEAT -> pressedKeys[evdev] = modifiers
+                KeyMapper.PHASE_UP -> pressedKeys.remove(evdev)
+            }
+        }
+        return true
+    }
+
     /** Explicitly emit cancel for active contacts (lifecycle/focus loss). */
     fun cancelAll(reason: String) {
         val count = capture.cancelAll(reason)
+        releaseAllKeys(reason)
         if (count > 0) {
             Log.i(TAG, "cancel reason=$reason contacts=$count")
         }
@@ -114,37 +157,61 @@ class InputController(private val view: View) {
 
     private fun cancelAllInternal(reason: String) {
         val count = capture.cancelAll(reason)
+        releaseAllKeys(reason)
         if (count > 0) {
             Log.i(TAG, "cancel reason=$reason contacts=$count")
         }
     }
 
+    /** Best-effort key-up for every key still held when capture is lost. */
+    private fun releaseAllKeys(reason: String) {
+        if (pressedKeys.isEmpty()) return
+        val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
+        val pending = ArrayList(pressedKeys.entries)
+        pressedKeys.clear()
+        for ((keycode, modifiers) in pending) {
+            sender.offerKey(
+                KeyInputEvent(
+                    keycode = keycode,
+                    phase = KeyMapper.PHASE_UP,
+                    modifiers = modifiers,
+                    timestampUs = nowUs
+                )
+            )
+        }
+        Log.i(TAG, "release_keys reason=$reason keys=${pending.size}")
+    }
+
     fun onSessionEnded() {
         val cancelled = capture.cancelAll("session_end")
+        releaseAllKeys("session_end")
         if (cancelled > 0) {
             Log.i(TAG, "cancel reason=session_end contacts=$cancelled")
         }
+        val wasEnabled = enabled || keyboardEnabled || senderEnabled
         sender.setEnabled(false)
         sender.detach()
         writer = null
         grant = null
         capture.setGrant(null)
+        pressedKeys.clear()
         streamActive = false
         streamWidth = 0
         streamHeight = 0
         contentRect = null
         capture.updateContentRect(null)
-        if (enabled) {
-            enabled = false
-            capture.setEnabled(false)
+        enabled = false
+        keyboardEnabled = false
+        senderEnabled = false
+        capture.setEnabled(false)
+        if (wasEnabled) {
             Log.i(TAG, "disabled reason=session_end")
-        } else {
-            capture.setEnabled(false)
         }
     }
 
     fun shutdown() {
         cancelAllInternal("destroy")
+        pressedKeys.clear()
         sender.shutdown()
     }
 
@@ -174,18 +241,37 @@ class InputController(private val view: View) {
     }
 
     private fun updateEnabled(reason: String) {
-        val newEnabled = resumed &&
+        val g = grant
+        val newCaptureEnabled = resumed &&
             streamActive &&
-            grant?.hasAnyTool == true &&
+            g?.hasAnyTool == true &&
             contentRect != null &&
             writer != null
-        if (newEnabled == enabled) return
-        val g = grant
+        val newKeyboardEnabled = resumed &&
+            streamActive &&
+            g?.hasKeyboard == true &&
+            writer != null
+        val newSenderEnabled = newCaptureEnabled || newKeyboardEnabled
+        if (newCaptureEnabled == enabled &&
+            newKeyboardEnabled == keyboardEnabled &&
+            newSenderEnabled == senderEnabled
+        ) {
+            return
+        }
         val rectText = contentRect?.brief() ?: "none"
-        if (!newEnabled) {
-            capture.setEnabled(false)
-            sender.setEnabled(false)
-            enabled = false
+        if (keyboardEnabled && !newKeyboardEnabled) {
+            releaseAllKeys("keyboard_disabled:$reason")
+        }
+        if (newCaptureEnabled != enabled) {
+            enabled = newCaptureEnabled
+            capture.setEnabled(newCaptureEnabled)
+        }
+        keyboardEnabled = newKeyboardEnabled
+        if (newSenderEnabled != senderEnabled) {
+            senderEnabled = newSenderEnabled
+            sender.setEnabled(newSenderEnabled)
+        }
+        if (!newSenderEnabled) {
             val stats = sender.stats()
             Log.i(
                 TAG,
@@ -194,9 +280,6 @@ class InputController(private val view: View) {
                     "sent=${stats.sent} dropped=${stats.dropped}"
             )
         } else {
-            enabled = true
-            capture.setEnabled(true)
-            sender.setEnabled(true)
             Log.i(
                 TAG,
                 "enabled reason=$reason tools=${g?.summary() ?: "none"} " +
