@@ -139,6 +139,13 @@ pub fn build_ffmpeg_args_with_framing(
     build_ffmpeg_args_tuned(config, output, framing, &EncoderTuning::default())
 }
 
+/// Cap the encoder VBV buffer for MPEG-TS live framing so a single encoded
+/// access unit stays below the 16-bit PES length limit (65535 bytes including
+/// the PES header). 400 kbit = 50 KB leaves a wide margin below the ~65.5 KB
+/// limit, so FFmpeg always writes an explicit PES length and never needs the
+/// ambiguous length-0 PES fallback on the live path.
+const MPEGTS_PES_SAFE_BUF_BITS: u64 = 400_000;
+
 pub fn build_ffmpeg_args_tuned(
     config: &EncodeConfig,
     output: OutputTarget<'_>,
@@ -146,6 +153,11 @@ pub fn build_ffmpeg_args_tuned(
     tuning: &EncoderTuning,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    let bufsize_bps = if matches!(framing, StreamFraming::MpegTs) {
+        config.bitrate_bps.min(MPEGTS_PES_SAFE_BUF_BITS)
+    } else {
+        config.bitrate_bps
+    };
     if !matches!(config.input, InputMode::RawVideo { .. }) {
         // In rawvideo mode stdin is the media input, so FFmpeg must not be told
         // to ignore stdin.
@@ -214,7 +226,7 @@ pub fn build_ffmpeg_args_tuned(
                 "-maxrate".into(),
                 config.bitrate_bps.to_string(),
                 "-bufsize".into(),
-                config.bitrate_bps.to_string(),
+                bufsize_bps.to_string(),
                 "-rc_mode".into(),
                 "CBR".into(),
             ]);
@@ -252,7 +264,7 @@ pub fn build_ffmpeg_args_tuned(
                 "-maxrate".into(),
                 config.bitrate_bps.to_string(),
                 "-bufsize".into(),
-                config.bitrate_bps.to_string(),
+                bufsize_bps.to_string(),
                 "-g".into(),
                 config.gop_frames().to_string(),
                 "-bf".into(),
@@ -566,6 +578,11 @@ mod tests {
         assert_eq!(mpegts.last().map(String::as_str), Some("pipe:1"));
         assert_eq!(arg_value(&mpegts, "-omit_video_pes_length"), Some("0"));
         assert_eq!(arg_value(&mpegts, "-flush_packets"), Some("1"));
+        // Keep every live AU under the 16-bit MPEG-TS PES length limit.
+        assert_eq!(
+            arg_value(&mpegts, "-bufsize"),
+            Some(MPEGTS_PES_SAFE_BUF_BITS.to_string().as_str())
+        );
         assert_eq!(arg_value(&mpegts, "-async_depth"), Some("2"));
         assert_eq!(arg_value(&mpegts, "-low_power"), Some("1"));
 

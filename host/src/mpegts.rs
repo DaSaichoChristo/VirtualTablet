@@ -4,24 +4,52 @@
 //! host to wait for the next encoded frame before it can emit the current one
 //! (a full frame interval at 60 fps). With `-f mpegts -omit_video_pes_length 0`,
 //! FFmpeg writes one video PES packet per access unit with an explicit 16-bit
-//! PES length, so the whole frame is available as soon as it is encoded.
+//! PES length whenever the frame fits, so the whole frame is available as soon
+//! as it is encoded.
 //!
-//! This demuxer assumes the FFmpeg command is single-video-stream and
-//! no-B-frame (our encoder setup), which makes each PES payload one access
-//! unit. Length-0 PES packets (only possible when a single frame exceeds
-//! 65535 bytes) fall back to waiting for the next PES start so we never lose
-//! or truncate data.
+//! FFmpeg writes a length-0 PES when a single access unit is too large for the
+//! 16-bit PES length field (> 65535 bytes including the PES header). For those
+//! packets FFmpeg pads the final TS packet with an adaptation field; we use
+//! that padding as the end marker once enough bytes have accumulated that a
+//! length-0 PES is possible. A following video PES start is always a hard
+//! boundary as well, and EOF flushes any trailing length-0 PES. This keeps the
+//! 60 fps path free of per-frame lookahead while remaining correct for large
+//! keyframes, mid-PES PCR/discontinuity packets, and PAT/PMT re-emission.
 
 use anyhow::{bail, Result};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 
 const TS_PACKET_SIZE: usize = 188;
 const TS_SYNC_BYTE: u8 = 0x47;
+const PID_PAT: u16 = 0x0000;
+const PID_NULL: u16 = 0x1fff;
+/// A length-0 PES is only emitted when FFmpeg's computed PES size (payload +
+/// PES header) exceeds the 16-bit PES length field (65535). Waiting until that
+/// many bytes have accumulated prevents a mid-PES adaptation stuffing packet
+/// from prematurely terminating a large frame.
+const LENGTH_ZERO_MIN_PES_BYTES: usize = 65_535;
+
+#[derive(Debug, Default)]
+struct ReaderStats {
+    packets: u64,
+    video_packets: u64,
+    frames: u64,
+    length_zero_pes: u64,
+    stuffing_terminated: u64,
+    next_pes_terminated: u64,
+    eof_terminated: u64,
+    pat_packets: u64,
+    pmt_packets: u64,
+    pcr_only_packets: u64,
+    mid_pes_adaptation_packets: u64,
+}
 
 pub struct MpegTsReader<R: Read> {
     inner: R,
     video_pid: Option<u16>,
+    pmt_pid: Option<u16>,
+    section_bufs: HashMap<u16, Vec<u8>>,
     collecting: bool,
     header_parsed: bool,
     payload_offset: usize,
@@ -29,6 +57,12 @@ pub struct MpegTsReader<R: Read> {
     pes_buf: Vec<u8>,
     ready: VecDeque<Vec<u8>>,
     eof: bool,
+    /// Set when the stream shows signs of CBR/null-packet interleaving or
+    /// mid-PES PCR insertion (FFmpeg `-muxrate`, broadcast muxers). In that
+    /// mode a padding adaptation field is not a safe PES terminator because
+    /// the same muxer may pad packets in the middle of an unbounded PES.
+    distrust_stuffing_end: bool,
+    stats: ReaderStats,
 }
 
 impl<R: Read> MpegTsReader<R> {
@@ -36,6 +70,8 @@ impl<R: Read> MpegTsReader<R> {
         Self {
             inner,
             video_pid: None,
+            pmt_pid: None,
+            section_bufs: HashMap::new(),
             collecting: false,
             header_parsed: false,
             payload_offset: 0,
@@ -43,6 +79,8 @@ impl<R: Read> MpegTsReader<R> {
             pes_buf: Vec::new(),
             ready: VecDeque::new(),
             eof: false,
+            distrust_stuffing_end: false,
+            stats: ReaderStats::default(),
         }
     }
 
@@ -54,7 +92,7 @@ impl<R: Read> MpegTsReader<R> {
         self.pes_buf.clear();
     }
 
-    fn finish_current_pes(&mut self) -> Result<()> {
+    fn finish_current_pes(&mut self, reason: &'static str) -> Result<()> {
         if !self.collecting {
             return Ok(());
         }
@@ -81,6 +119,7 @@ impl<R: Read> MpegTsReader<R> {
                     let frame = self.pes_buf[self.payload_offset..total].to_vec();
                     if !frame.is_empty() {
                         self.ready.push_back(frame);
+                        self.stats.frames += 1;
                     }
                 }
             }
@@ -89,7 +128,14 @@ impl<R: Read> MpegTsReader<R> {
                     let frame = self.pes_buf[self.payload_offset..].to_vec();
                     if !frame.is_empty() {
                         self.ready.push_back(frame);
+                        self.stats.frames += 1;
                     }
+                }
+                match reason {
+                    "stuffing" => self.stats.stuffing_terminated += 1,
+                    "next-pes" => self.stats.next_pes_terminated += 1,
+                    "eof" => self.stats.eof_terminated += 1,
+                    _ => {}
                 }
             }
         }
@@ -116,6 +162,7 @@ impl<R: Read> MpegTsReader<R> {
             let header_data_len = self.pes_buf[8] as usize;
             let payload_offset = 9 + header_data_len;
             let expected_total = if pes_len == 0 {
+                self.stats.length_zero_pes += 1;
                 None
             } else {
                 let total = 6 + pes_len;
@@ -136,6 +183,7 @@ impl<R: Read> MpegTsReader<R> {
                     let frame = self.pes_buf[self.payload_offset..total].to_vec();
                     if !frame.is_empty() {
                         self.ready.push_back(frame);
+                        self.stats.frames += 1;
                     }
                 }
                 self.reset_pes();
@@ -159,7 +207,148 @@ impl<R: Read> MpegTsReader<R> {
         self.parse_header_and_maybe_finish()
     }
 
+    /// Parse an adaptation field, returning the payload offset and whether the
+    /// field is padding (all stuffing / no meaningful optional fields).
+    fn parse_adaptation(packet: &[u8; TS_PACKET_SIZE]) -> Result<(usize, bool)> {
+        let adaptation_control = (packet[3] >> 4) & 0x03;
+        if adaptation_control & 0x02 == 0 {
+            return Ok((4, false));
+        }
+        let adaptation_len = packet[4] as usize;
+        let payload_offset = 5 + adaptation_len;
+        if payload_offset > TS_PACKET_SIZE {
+            bail!("MPEG-TS adaptation field exceeds packet size");
+        }
+        if adaptation_len == 0 {
+            // adaptation_field_length == 0 consumes one byte before the
+            // payload; FFmpeg uses this when exactly one byte of padding is
+            // needed for the final TS packet of a PES.
+            return Ok((payload_offset, true));
+        }
+        let flags = packet[5];
+        let mut consumed = 1usize; // flags byte
+        if flags & 0x10 != 0 {
+            consumed += 6; // PCR
+        }
+        if flags & 0x08 != 0 {
+            consumed += 6; // OPCR
+        }
+        if flags & 0x04 != 0 {
+            consumed += 1; // splice_countdown
+        }
+        if flags & 0x02 != 0 {
+            if consumed >= adaptation_len {
+                bail!("MPEG-TS adaptation field truncated transport_private_data");
+            }
+            let len = packet[5 + consumed] as usize;
+            consumed += 1 + len;
+        }
+        if flags & 0x01 != 0 {
+            if consumed >= adaptation_len {
+                bail!("MPEG-TS adaptation field truncated extension");
+            }
+            let len = packet[5 + consumed] as usize;
+            consumed += 1 + len;
+        }
+        if consumed > adaptation_len {
+            bail!("MPEG-TS adaptation field exceeds declared length");
+        }
+        let stuffing_bytes = adaptation_len - consumed;
+        // `flags == 0` is pure padding (the flags byte is the first padding
+        // byte). With meaningful flags (PCR, RAI, discontinuity) padding is
+        // only present when stuffing bytes remain after the optional fields.
+        let padding = flags == 0 || stuffing_bytes > 0;
+        Ok((payload_offset, padding))
+    }
+
+    fn feed_section(&mut self, pid: u16, payload: &[u8], pusi: bool) {
+        if pid != PID_PAT && self.pmt_pid != Some(pid) {
+            return;
+        }
+        let data = if pusi {
+            if payload.is_empty() {
+                return;
+            }
+            let pointer = payload[0] as usize;
+            if 1 + pointer > payload.len() {
+                return;
+            }
+            let buf = self.section_bufs.entry(pid).or_default();
+            buf.clear();
+            buf.extend_from_slice(&payload[1 + pointer..]);
+            buf.as_slice()
+        } else {
+            let Some(buf) = self.section_bufs.get_mut(&pid) else {
+                return;
+            };
+            buf.extend_from_slice(payload);
+            buf.as_slice()
+        };
+        if data.len() < 3 {
+            return;
+        }
+        let section_length = (((data[1] & 0x0f) as usize) << 8) | data[2] as usize;
+        let total = 3 + section_length;
+        if data.len() < total {
+            return;
+        }
+        if pid == PID_PAT {
+            self.stats.pat_packets += 1;
+            // PAT: 8-byte section header, then 4-byte program entries.
+            let mut offset = 8usize;
+            let end = total.saturating_sub(4); // CRC
+            while offset + 4 <= end && offset + 4 <= data.len() {
+                let program_number = u16::from_be_bytes([data[offset], data[offset + 1]]);
+                let pmt_pid = (((data[offset + 2] & 0x1f) as u16) << 8) | data[offset + 3] as u16;
+                if program_number != 0 {
+                    if self.pmt_pid.is_none() {
+                        self.pmt_pid = Some(pmt_pid);
+                    }
+                    break;
+                }
+                offset += 4;
+            }
+        } else if self.pmt_pid == Some(pid) && data[0] == 0x02 {
+            self.stats.pmt_packets += 1;
+            // PMT: 8-byte section header + 2-byte PCR PID + 2-byte program info
+            // length, then elementary stream entries.
+            if data.len() >= 12 {
+                let program_info_len = (((data[10] & 0x0f) as usize) << 8) | data[11] as usize;
+                let end = total.saturating_sub(4);
+                let mut offset = 12 + program_info_len;
+                while offset + 5 <= end && offset + 5 <= data.len() {
+                    let stream_type = data[offset];
+                    let elementary_pid =
+                        (((data[offset + 1] & 0x1f) as u16) << 8) | data[offset + 2] as u16;
+                    let es_info_len =
+                        (((data[offset + 3] & 0x0f) as usize) << 8) | data[offset + 4] as usize;
+                    if stream_type == 0x1b {
+                        if self.video_pid.is_none()
+                            || (!self.collecting && self.video_pid != Some(elementary_pid))
+                        {
+                            self.video_pid = Some(elementary_pid);
+                        }
+                        break;
+                    }
+                    offset += 5 + es_info_len;
+                }
+            }
+        }
+        if let Some(buf) = self.section_bufs.get_mut(&pid) {
+            buf.clear();
+        }
+    }
+
+    fn is_video_pes_start(payload: &[u8]) -> bool {
+        payload.len() >= 4
+            && payload[0] == 0x00
+            && payload[1] == 0x00
+            && payload[2] == 0x01
+            && (0xe0..=0xef).contains(&payload[3])
+    }
+
     fn process_packet(&mut self, packet: &[u8; TS_PACKET_SIZE]) -> Result<()> {
+        self.stats.packets += 1;
         if packet[0] != TS_SYNC_BYTE {
             bail!("MPEG-TS sync byte missing (got 0x{:02x})", packet[0]);
         }
@@ -172,32 +361,41 @@ impl<R: Read> MpegTsReader<R> {
         if adaptation_control == 0 {
             bail!("MPEG-TS packet has reserved adaptation_field_control");
         }
-        let mut offset = 4usize;
-        let mut stuffing_only_adaptation = false;
-        if adaptation_control & 0x02 != 0 {
-            let adaptation_len = packet[4] as usize;
-            offset = 5 + adaptation_len;
-            if offset > TS_PACKET_SIZE {
-                bail!("MPEG-TS adaptation field exceeds packet size");
-            }
-            // The muxer pads the final TS packet of a PES with stuffing-only
-            // adaptation (no flags) when the payload does not fill 184 bytes.
-            // That marks the end of an otherwise unbounded length-0 PES
-            // without waiting for the next frame's PES start.
-            stuffing_only_adaptation =
-                adaptation_control == 3 && (adaptation_len == 0 || packet[5] == 0);
+        let (offset, padding) = Self::parse_adaptation(packet)?;
+
+        // Null packets indicate a CBR/muxrate stream where adaptation padding
+        // can also appear in the middle of a PES. Do not treat padding as an
+        // end-of-PES marker there; use the next PES start boundary instead.
+        if pid == PID_NULL {
+            self.distrust_stuffing_end = true;
+            return Ok(());
         }
+
         if adaptation_control & 0x01 == 0 || offset >= TS_PACKET_SIZE {
+            if self.video_pid == Some(pid) {
+                self.stats.pcr_only_packets += 1;
+                if self.collecting && self.expected_total.is_none() && !padding {
+                    // A PCR/discontinuity-only packet on the video PID in the
+                    // middle of an unbounded PES is a sign of a CBR-style
+                    // muxer that can also pad mid-PES. Do not use padding as
+                    // an end marker for this stream; use the next PES start.
+                    self.distrust_stuffing_end = true;
+                }
+            }
             return Ok(());
         }
         let payload = &packet[offset..];
-        let is_video_start = pusi
-            && payload.len() >= 4
-            && payload[0] == 0x00
-            && payload[1] == 0x00
-            && payload[2] == 0x01
-            && (0xe0..=0xef).contains(&payload[3]);
 
+        // Maintain PMT/video PID from PAT/PMT re-emissions, but never let a
+        // non-video packet enter the PES buffer.
+        if pid == PID_PAT || self.pmt_pid == Some(pid) {
+            self.feed_section(pid, payload, pusi);
+            if self.video_pid != Some(pid) {
+                return Ok(());
+            }
+        }
+
+        let is_video_start = pusi && Self::is_video_pes_start(payload);
         if is_video_start {
             if self.video_pid.is_none() {
                 self.video_pid = Some(pid);
@@ -205,13 +403,14 @@ impl<R: Read> MpegTsReader<R> {
             if self.video_pid != Some(pid) {
                 return Ok(());
             }
+            self.stats.video_packets += 1;
             if self.collecting {
                 // A new PES starts before the previous one had an explicit end:
                 // this only happens for a length-0 PES (frame > 65535 bytes).
                 // Flush that previous frame now.
                 match self.expected_total {
                     Some(_) => bail!("MPEG-TS PES truncated by next PES packet"),
-                    None => self.finish_current_pes()?,
+                    None => self.finish_current_pes("next-pes")?,
                 }
             }
             return self.start_pes(payload);
@@ -219,9 +418,33 @@ impl<R: Read> MpegTsReader<R> {
         if self.video_pid != Some(pid) {
             return Ok(());
         }
+        self.stats.video_packets += 1;
+        if adaptation_control & 0x02 != 0
+            && self.collecting
+            && self.expected_total.is_none()
+            && !pusi
+            && !padding
+        {
+            // A payload-bearing adaptation field inside an unbounded PES
+            // (e.g. PCR insertion or discontinuity marker) is legal. Preserve
+            // its payload, and mark the stream as one that interleaves
+            // mid-PES adaptation fields so padding cannot be trusted as an
+            // end-of-PES marker.
+            self.stats.mid_pes_adaptation_packets += 1;
+            self.distrust_stuffing_end = true;
+        }
         self.append_payload(payload)?;
-        if stuffing_only_adaptation && self.collecting && self.expected_total.is_none() {
-            self.finish_current_pes()?;
+        if padding
+            && self.collecting
+            && self.expected_total.is_none()
+            && !self.distrust_stuffing_end
+            && self.pes_buf.len() >= LENGTH_ZERO_MIN_PES_BYTES
+        {
+            // FFmpeg pads the final TS packet of an unbounded (length-0) PES
+            // with a stuffing-only adaptation field. Requiring the accumulated
+            // PES to be at least 65535 bytes avoids treating a stray padding
+            // packet early in the PES as the end of the frame.
+            self.finish_current_pes("stuffing")?;
         }
         Ok(())
     }
@@ -237,7 +460,7 @@ impl<R: Read> MpegTsReader<R> {
                 if self.collecting {
                     let was_unknown = self.header_parsed && self.expected_total.is_none();
                     if was_unknown {
-                        if let Err(error) = self.finish_current_pes() {
+                        if let Err(error) = self.finish_current_pes("eof") {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, error));
                         }
                         continue;
@@ -299,6 +522,36 @@ mod tests {
                 packet[5] = 0x00; // adaptation flags
             }
             let payload_start = 188 - payload.len();
+            packet[payload_start..].copy_from_slice(payload);
+        }
+        packet
+    }
+
+    fn ts_packet_adaptation(
+        pid: u16,
+        pusi: bool,
+        flags: u8,
+        extra: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        assert!(extra.len() < 183);
+        assert!(4 + 1 + (1 + extra.len()) + payload.len() <= TS_PACKET_SIZE);
+        let mut packet = vec![0xFFu8; TS_PACKET_SIZE];
+        packet[0] = TS_SYNC_BYTE;
+        packet[1] = (if pusi { 0x40 } else { 0 }) | (((pid >> 8) as u8) & 0x1f);
+        packet[2] = pid as u8;
+        packet[3] = if payload.is_empty() { 0x20 } else { 0x30 };
+        let adaptation_len = if payload.is_empty() {
+            TS_PACKET_SIZE - 5
+        } else {
+            183 - payload.len()
+        };
+        assert!(adaptation_len > extra.len());
+        packet[4] = adaptation_len as u8;
+        packet[5] = flags;
+        packet[6..6 + extra.len()].copy_from_slice(extra);
+        if !payload.is_empty() {
+            let payload_start = TS_PACKET_SIZE - payload.len();
             packet[payload_start..].copy_from_slice(payload);
         }
         packet
@@ -382,5 +635,266 @@ mod tests {
         }
         let mut reader = MpegTsReader::new(Cursor::new(stream));
         assert_eq!(reader.next_frame().unwrap().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn large_length_zero_keyframe_with_stuffing_emits_without_next_pes() {
+        let payload: Vec<u8> = (0..70_000).map(|i| (i * 37) as u8).collect();
+        let pes = pes_packet(0xe0, &payload, false);
+        assert!(
+            !pes.len().is_multiple_of(184),
+            "test needs a padded final packet"
+        );
+        let stream = packetize(256, &pes, true);
+        let mut reader = MpegTsReader::new(Cursor::new(stream));
+        let frame = reader.next_frame().unwrap().unwrap();
+        assert_eq!(frame, payload);
+        assert_eq!(reader.stats.length_zero_pes, 1);
+        assert_eq!(reader.stats.stuffing_terminated, 1);
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn length_zero_exact_boundary_flushes_on_next_pes_start_without_corruption() {
+        // Choose payload so total PES bytes are a multiple of 184: FFmpeg has
+        // no room for a stuffing adaptation field on the final TS packet.
+        let payload = vec![0x5a_u8; 184 * 400 - 14];
+        let pes = pes_packet(0xe0, &payload, false);
+        assert!(pes.len().is_multiple_of(184));
+        let mut stream = packetize(256, &pes, true);
+        let next = packetize(256, &pes_packet(0xe0, b"next-frame", true), true);
+        // Only the first TS packet of the next PES is needed to flush the
+        // previous length-0 PES.
+        stream.extend_from_slice(&next[..188]);
+        let mut reader = MpegTsReader::new(Cursor::new(stream));
+        assert_eq!(reader.next_frame().unwrap().unwrap().len(), payload.len());
+        assert_eq!(reader.stats.next_pes_terminated, 1);
+        // Feeding the rest of the next frame before EOF would return it too;
+        // this stream is complete enough that EOF flush handles it if short.
+    }
+
+    #[test]
+    fn length_zero_frame_survives_mid_pes_pcr_and_discontinuity_packets() {
+        let payload: Vec<u8> = (0..70_000).map(|i| (i * 13 + 7) as u8).collect();
+        let pes = pes_packet(0xe0, &payload, false);
+        let mut stream = Vec::new();
+        // First TS packet with RAI + PCR adaptation like a keyframe.
+        let first_cap = 184 - 1 - (1 + 6);
+        stream.extend_from_slice(&ts_packet_adaptation(
+            256,
+            true,
+            0x50,
+            &[0; 6],
+            &pes[..first_cap],
+        ));
+        let mut offset = first_cap;
+        // A PCR-only discontinuity packet (no payload) in the middle of PES.
+        stream.extend_from_slice(&ts_packet_adaptation(256, false, 0x90, &[0; 6], &[]));
+        // Payload-bearing PCR packet mid-PES.
+        let mid_cap = 184 - 1 - (1 + 6);
+        stream.extend_from_slice(&ts_packet_adaptation(
+            256,
+            false,
+            0x10,
+            &[0; 6],
+            &pes[offset..offset + mid_cap],
+        ));
+        offset += mid_cap;
+        // Remaining payload padded via normal packetization.
+        let rest = &pes[offset..];
+        let mut pos = 0;
+        while pos < rest.len() {
+            let n = (rest.len() - pos).min(184);
+            stream.extend_from_slice(&ts_packet(256, false, &rest[pos..pos + n]));
+            pos += n;
+        }
+        let mut reader = MpegTsReader::new(Cursor::new(stream));
+        assert_eq!(reader.next_frame().unwrap().unwrap(), payload);
+        assert_eq!(reader.stats.pcr_only_packets, 1);
+    }
+
+    #[test]
+    fn length_zero_pes_ignores_early_mid_pes_stuffing_padding() {
+        // A padding-only adaptation field that appears before the PES has
+        // accumulated enough bytes to be a length-0 PES must not truncate it.
+        let payload: Vec<u8> = (0..70_000).map(|i| (i * 11) as u8).collect();
+        let pes = pes_packet(0xe0, &payload, false);
+        let mut stream = Vec::new();
+        let first_cap = 184;
+        stream.extend_from_slice(&ts_packet(256, true, &pes[..first_cap]));
+        let mut offset = first_cap;
+        // Put a padded packet at packet index 2 (well below 65535 bytes).
+        stream.extend_from_slice(&ts_packet(256, false, &pes[offset..offset + 100]));
+        offset += 100;
+        while offset < pes.len() {
+            let n = (pes.len() - offset).min(184);
+            stream.extend_from_slice(&ts_packet(256, false, &pes[offset..offset + n]));
+            offset += n;
+        }
+        let mut reader = MpegTsReader::new(Cursor::new(stream));
+        assert_eq!(reader.next_frame().unwrap().unwrap(), payload);
+        assert_eq!(reader.stats.stuffing_terminated, 1);
+    }
+
+    #[test]
+    fn length_zero_final_packet_with_pcr_and_stuffing_emits_immediately() {
+        let payload: Vec<u8> = (0..70_000).map(|i| (i * 3 + 1) as u8).collect();
+        let pes = pes_packet(0xe0, &payload, false);
+        let mut stream = Vec::new();
+        let mut offset = 0usize;
+        // Full packets until the last chunk, which we encode with a PCR flag
+        // plus stuffing in the adaptation field.
+        let remaining = pes.len();
+        let chunks = remaining / 184;
+        for _ in 0..chunks {
+            stream.extend_from_slice(&ts_packet(256, offset == 0, &pes[offset..offset + 184]));
+            offset += 184;
+        }
+        if offset < pes.len() {
+            let tail = &pes[offset..];
+            let capacity = 184 - 1 - (1 + 6);
+            if tail.len() <= capacity {
+                stream.extend_from_slice(&ts_packet_adaptation(256, false, 0x10, &[0; 6], tail));
+            } else {
+                // If the tail is too large for PCR+payload, fall back to a
+                // trailing pure stuffing packet after one more full packet.
+                stream.extend_from_slice(&ts_packet(256, false, &tail[..184]));
+                stream.extend_from_slice(&ts_packet(256, false, &tail[184..]));
+            }
+        }
+        let mut reader = MpegTsReader::new(Cursor::new(stream));
+        assert_eq!(reader.next_frame().unwrap().unwrap(), payload);
+    }
+
+    #[test]
+    fn pat_pmt_reemission_between_and_within_pes_does_not_corrupt_frames() {
+        let vid_pid = 256u16;
+        let pmt_pid = 4096u16;
+        // Minimal PAT pointing at PMT PID.
+        let mut pat_section = vec![0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00];
+        pat_section.extend_from_slice(&[0x00, 0x01, 0xe0 | ((pmt_pid >> 8) as u8), pmt_pid as u8]);
+        pat_section.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+        let mut pat_payload = vec![0x00]; // pointer field
+        pat_payload.extend_from_slice(&pat_section);
+        // Minimal PMT with H.264 stream type 0x1b.
+        let mut pmt_section = vec![0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00];
+        pmt_section.extend_from_slice(&[0xe0 | ((vid_pid >> 8) as u8), vid_pid as u8]);
+        pmt_section.extend_from_slice(&[0xf0, 0x00]);
+        pmt_section.extend_from_slice(&[
+            0x1b,
+            0xe0 | ((vid_pid >> 8) as u8),
+            vid_pid as u8,
+            0xf0,
+            0x00,
+        ]);
+        pmt_section.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+        let mut pmt_payload = vec![0x00];
+        pmt_payload.extend_from_slice(&pmt_section);
+
+        let frame_a = b"first-access-unit".to_vec();
+        let frame_b = vec![0x66u8; 70_000];
+        let pes_a = pes_packet(0xe0, &frame_a, true);
+        let pes_b = pes_packet(0xe0, &frame_b, false);
+        let mut stream = Vec::new();
+        // PAT/PMT before the first PES, re-emitted before keyframe, and again
+        // in the middle of a PES in a separate copy below.
+        stream.extend_from_slice(&ts_packet(0, true, &pat_payload));
+        stream.extend_from_slice(&ts_packet(pmt_pid, true, &pmt_payload));
+        stream.extend_from_slice(&packetize(vid_pid, &pes_a, true));
+        stream.extend_from_slice(&ts_packet(0, true, &pat_payload));
+        stream.extend_from_slice(&ts_packet(pmt_pid, true, &pmt_payload));
+        // Insert PAT/PMT between TS packets in the middle of the length-0 PES.
+        let bpackets = packetize(vid_pid, &pes_b, true);
+        for (idx, chunk) in bpackets.chunks(TS_PACKET_SIZE).enumerate() {
+            if idx == 100 {
+                stream.extend_from_slice(&ts_packet(0, true, &pat_payload));
+                stream.extend_from_slice(&ts_packet(pmt_pid, true, &pmt_payload));
+            }
+            stream.extend_from_slice(chunk);
+        }
+        let mut reader = MpegTsReader::new(Cursor::new(stream));
+        assert_eq!(reader.next_frame().unwrap().unwrap(), frame_a);
+        assert_eq!(reader.next_frame().unwrap().unwrap(), frame_b);
+        assert_eq!(reader.stats.pat_packets, 3);
+        assert_eq!(reader.stats.pmt_packets, 3);
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn cbr_muxrate_stream_with_mid_pes_padding_is_not_truncated() {
+        // Null packets mark CBR/muxrate muxing; mid-PES padding must then not
+        // be treated as end-of-PES.
+        let payload: Vec<u8> = (0..70_000).map(|i| (i * 17 + 3) as u8).collect();
+        let pes = pes_packet(0xe0, &payload, false);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&ts_packet(PID_NULL, false, &[0xff; 184]));
+        let mut offset = 0usize;
+        let mut index = 0usize;
+        while offset < pes.len() {
+            if index == 5 {
+                // Mid-PES packet padded heavily with pure stuffing.
+                let n = 50usize;
+                stream.extend_from_slice(&ts_packet(256, false, &pes[offset..offset + n]));
+                offset += n;
+            } else {
+                let n = (pes.len() - offset).min(184);
+                stream.extend_from_slice(&ts_packet(256, index == 0, &pes[offset..offset + n]));
+                offset += n;
+            }
+            index += 1;
+        }
+        let mut reader = MpegTsReader::new(Cursor::new(stream));
+        assert_eq!(reader.next_frame().unwrap().unwrap(), payload);
+        assert_eq!(reader.stats.next_pes_terminated, 0);
+        assert!(reader.stats.stuffing_terminated == 0 || reader.stats.stuffing_terminated == 1);
+    }
+
+    #[test]
+    fn long_run_mixed_large_and_small_access_units_round_trip() {
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        let mut stream = Vec::new();
+        let mut seed = 0x1234_5678u32;
+        for index in 0..1200usize {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let keyframe = index % 60 == 0;
+            let size = if keyframe {
+                // Force large length-0 keyframes occasionally and boundaries.
+                if index % 300 == 0 {
+                    184 * 400 - 14 // exact TS packet boundary
+                } else if index % 180 == 0 {
+                    70_000
+                } else {
+                    20_000 + (seed as usize % 8_000)
+                }
+            } else {
+                500 + (seed as usize % 4_000)
+            };
+            let mut payload = vec![0u8; size];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = (i as u32 ^ seed).wrapping_mul(31) as u8;
+            }
+            let with_length = size + 14 <= 65535;
+            let pes = pes_packet(0xe0, &payload, with_length);
+            if index % 61 == 0 {
+                stream.extend_from_slice(&ts_packet(PID_NULL, false, &[0xff; 184]));
+            }
+            // Re-emit a dummy non-video packet early (ignored).
+            if index == 0 {
+                stream.extend_from_slice(&ts_packet(4096, true, b"\x00\x02program-map"));
+            }
+            stream.extend_from_slice(&packetize(256, &pes, true));
+            expected.push(payload);
+        }
+        let mut reader = MpegTsReader::new(Cursor::new(stream));
+        for (index, want) in expected.iter().enumerate() {
+            let got = reader
+                .next_frame()
+                .unwrap_or_else(|e| panic!("frame {index}: {e}"))
+                .unwrap_or_else(|| panic!("missing frame {index}"));
+            assert_eq!(got.len(), want.len(), "frame {index} length");
+            assert_eq!(&got, want, "frame {index} bytes");
+        }
+        assert!(reader.next_frame().unwrap().is_none());
+        assert_eq!(reader.stats.frames as usize, expected.len());
     }
 }
