@@ -20,6 +20,18 @@ pub struct Monitor {
     pub height: u32,
     #[serde(rename = "refreshRate")]
     pub refresh_rate: f64,
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default = "default_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub transform: u32,
+}
+
+fn default_scale() -> f64 {
+    1.0
 }
 
 /// Validate a vt-host-generated output name.

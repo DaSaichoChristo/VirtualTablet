@@ -9,6 +9,11 @@ use crate::capture::{
     LatestFrame,
 };
 use crate::encoder::{spawn_stream_encoder, EncodeConfig};
+use crate::input::{
+    negotiate_input, raw_is_input_line, spawn_input_session, InputGeometry, InputHost,
+    InputPipeline, InputRoute, InputSession, InputSessionConfig, PenMapping, RejectLogger,
+    ReleaseReason,
+};
 use crate::protocol::{
     decode_client_line, encode_host_message, encode_media_message, ClientMessage, ColorInfo,
     DeviceInfo, HostMessage, MediaHeader, FLAG_KEYFRAME, MAX_CLIENT_LINE, MSG_FRAME, MSG_PPS,
@@ -54,6 +59,8 @@ pub struct ServerConfig {
     pub stats_file: Option<PathBuf>,
     /// Emit per-frame/per-NAL tracing in addition to concise default logs.
     pub verbose: bool,
+    /// Host-run-scoped input backends/capabilities (disabled or fake for tests).
+    pub input: Arc<InputHost>,
 }
 
 impl ServerConfig {
@@ -71,6 +78,10 @@ pub struct SessionPlan {
     pub encode: EncodeConfig,
     pub capture: Option<CaptureTarget>,
     pub source_label: String,
+    /// Owned output logical geometry resolved during prepare_session.
+    pub input_geometry: InputGeometry,
+    /// Owned output name when this is a live Hyprland session.
+    pub output_name: Option<String>,
 }
 
 impl SessionPlan {
@@ -79,6 +90,8 @@ impl SessionPlan {
             encode: config.encode.clone(),
             capture: config.capture.clone(),
             source_label: config.source_label.clone(),
+            input_geometry: InputGeometry::synthetic(config.encode.width, config.encode.height),
+            output_name: None,
         }
     }
 
@@ -348,7 +361,7 @@ impl Drop for ChildGuard {
     }
 }
 
-fn client_reader_loop(stream: TcpStream, tx: Sender<ClientEvent>) {
+fn client_reader_loop(stream: TcpStream, tx: Sender<ClientEvent>, route: Arc<InputRoute>) {
     let mut reader = BufReader::new(stream);
     loop {
         let mut line = Vec::new();
@@ -367,7 +380,15 @@ fn client_reader_loop(stream: TcpStream, tx: Sender<ClientEvent>) {
                 }
                 match String::from_utf8(line) {
                     Ok(text) => {
-                        if tx.send(ClientEvent::Line(text)).is_err() {
+                        let mut routed = false;
+                        if let Some(pipeline) = route.current_pipeline() {
+                            let parsed = crate::input::parse_input_line(&text);
+                            if !matches!(parsed, crate::input::ParsedInputLine::NotInput) {
+                                pipeline.ingest_parsed(parsed, Instant::now());
+                                routed = true;
+                            }
+                        }
+                        if !routed && tx.send(ClientEvent::Line(text)).is_err() {
                             break;
                         }
                     }
@@ -518,7 +539,9 @@ fn handle_connection<C: SessionController>(
             .try_clone()
             .context("failed to clone client socket")?;
         let (tx, rx) = mpsc::channel();
-        let reader_handle = thread::spawn(move || client_reader_loop(read_half, tx));
+        let input_route = InputRoute::new();
+        let reader_route = input_route.clone();
+        let reader_handle = thread::spawn(move || client_reader_loop(read_half, tx, reader_route));
         let mut writer = stream;
 
         let session_result = (|| -> Result<()> {
@@ -543,7 +566,8 @@ fn handle_connection<C: SessionController>(
                                 token,
                                 device,
                                 codecs,
-                            }) => break (protocol, token, device, codecs),
+                                input,
+                            }) => break (protocol, token, device, codecs, input),
                             Ok(other) => {
                                 let message =
                                     format!("expected hello as first message, got {other:?}");
@@ -561,7 +585,7 @@ fn handle_connection<C: SessionController>(
                     }
                 }
             };
-            let (client_protocol, token, device, codecs) = hello;
+            let (client_protocol, token, device, codecs, hello_input) = hello;
 
             if client_protocol != PROTOCOL_VERSION {
                 let message = format!(
@@ -617,6 +641,31 @@ fn handle_connection<C: SessionController>(
                 }
             };
 
+            // ---- input capability negotiation (after auth+plan, before stream_start) ----
+            let prepared_input = config
+                .input
+                .prepare_session(&plan.input_geometry, plan.output_name.as_deref());
+            let input_grant = negotiate_input(
+                hello_input.as_ref(),
+                &prepared_input.availability,
+                config.input.config().enabled(),
+            );
+            let session_pen_mapping = prepared_input.pen_mapping.unwrap_or(PenMapping::Output);
+            if input_grant
+                .as_ref()
+                .is_some_and(|grant| grant.pen || grant.eraser)
+            {
+                let rect = plan.input_geometry.output;
+                eprintln!(
+                    "input: pen mapping={} rect={},{},{},{}",
+                    session_pen_mapping.as_str(),
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height
+                );
+            }
+
             // ---- stream_start ----
             let encode = &plan.encode;
             let fps = encode.fps.max(1);
@@ -645,8 +694,23 @@ fn handle_connection<C: SessionController>(
                     gop_frames: encode.gop_frames(),
                     color: ColorInfo::bt709_limited(),
                     source: plan.source_label.clone(),
+                    input: input_grant.clone(),
                 },
             )?;
+            if let Some(grant) = &input_grant {
+                eprintln!(
+                    "input: session session={} touch={} pen={} eraser={} max_contacts={}",
+                    session_id,
+                    if grant.touch { "on" } else { "off" },
+                    if grant.pen { "on" } else { "off" },
+                    if grant.eraser { "on" } else { "off" },
+                    grant.max_contacts,
+                );
+            }
+            let input_pipeline = input_grant
+                .as_ref()
+                .map(|grant| InputPipeline::new(grant.clone(), Instant::now()));
+            let ungranted_logger = RejectLogger::new();
 
             // ---- ready ----
             let ready_deadline = Instant::now() + READY_TIMEOUT;
@@ -661,6 +725,14 @@ fn handle_connection<C: SessionController>(
                     Some(ClientEvent::Line(line)) => {
                         let line = line.trim();
                         if line.is_empty() {
+                            continue;
+                        }
+                        if raw_is_input_line(line) {
+                            if let Some(pipeline) = &input_pipeline {
+                                pipeline.reject_line(line, "input before ready");
+                            } else {
+                                ungranted_logger.log_reason("input before ready or not granted");
+                            }
                             continue;
                         }
                         match decode_client_line(line) {
@@ -682,6 +754,26 @@ fn handle_connection<C: SessionController>(
                 }
             }
 
+            let input_session = match (input_pipeline, input_grant) {
+                (Some(pipeline), Some(grant)) => match spawn_input_session(InputSessionConfig {
+                    host: &config.input,
+                    pipeline,
+                    route: input_route.clone(),
+                    grant,
+                    geometry: plan.input_geometry,
+                    pen_mapping: session_pen_mapping,
+                    config: config.input.config(),
+                    session_id: session_id.clone(),
+                }) {
+                    Ok(session) => Some(session),
+                    Err(error) => {
+                        eprintln!("input: backend action unavailable reason={error:#}");
+                        None
+                    }
+                },
+                _ => None,
+            };
+
             stream_frames(
                 &mut writer,
                 &rx,
@@ -691,6 +783,7 @@ fn handle_connection<C: SessionController>(
                 &session_id,
                 controller,
                 stats_writer,
+                input_session,
             )
         })();
 
@@ -792,6 +885,29 @@ fn session_deadline_reached(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.is_some_and(|deadline| now >= deadline)
 }
 
+fn pending_client_bye(rx: &Receiver<ClientEvent>) -> bool {
+    for _ in 0..512 {
+        match rx.try_recv() {
+            Ok(ClientEvent::Line(line)) => {
+                if decode_client_line(line.trim()).ok() == Some(ClientMessage::Bye) {
+                    return true;
+                }
+            }
+            Ok(ClientEvent::Eof) | Ok(ClientEvent::Error(_)) => {}
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+    false
+}
+
+fn disconnected_or_bye(rx: &Receiver<ClientEvent>) -> ReleaseReason {
+    if pending_client_bye(rx) {
+        ReleaseReason::Bye
+    } else {
+        ReleaseReason::Disconnect
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_frames<C: SessionController>(
     writer: &mut TcpStream,
@@ -802,7 +918,11 @@ fn stream_frames<C: SessionController>(
     session_id: &str,
     controller: &mut C,
     stats_writer: &mut Option<StatsWriter>,
+    input_session: Option<InputSession>,
 ) -> Result<()> {
+    let mut input_session = input_session;
+    let mut release_reason = ReleaseReason::SessionEnd;
+    let ungranted_logger = RejectLogger::new();
     let encode = &plan.encode;
     let fps = encode.fps.max(1);
     let live = plan.capture.is_some();
@@ -917,6 +1037,7 @@ fn stream_frames<C: SessionController>(
         loop {
             if stop.load(Ordering::Relaxed) {
                 eprintln!("stop requested");
+                release_reason = ReleaseReason::Stop;
                 break;
             }
             if session_deadline_reached(session_deadline, Instant::now()) {
@@ -941,6 +1062,14 @@ fn stream_frames<C: SessionController>(
                     Ok(ClientEvent::Line(line)) => {
                         let line = line.trim();
                         if line.is_empty() {
+                            continue;
+                        }
+                        if raw_is_input_line(line) {
+                            if let Some(session) = &input_session {
+                                session.ingest_line(line, Instant::now());
+                            } else {
+                                ungranted_logger.log_reason("input not granted");
+                            }
                             continue;
                         }
                         match decode_client_line(line) {
@@ -968,7 +1097,11 @@ fn stream_frames<C: SessionController>(
                             }
                             Ok(ClientMessage::Bye) => {
                                 eprintln!("tablet closed the session");
+                                release_reason = ReleaseReason::Bye;
                                 client_gone = true;
+                            }
+                            Ok(ClientMessage::Input(_)) => {
+                                // Handled by the raw-input path above.
                             }
                             Ok(ClientMessage::Hello { .. }) => {
                                 eprintln!("ignoring duplicate hello");
@@ -977,21 +1110,25 @@ fn stream_frames<C: SessionController>(
                                 eprintln!("ignoring unexpected ready");
                             }
                             Err(error) => {
-                                eprintln!("ignoring invalid client message: {error}");
+                                ungranted_logger
+                                    .log_reason(format!("invalid client message: {error}"));
                             }
                         }
                     }
                     Ok(ClientEvent::Eof) => {
                         eprintln!("tablet disconnected");
+                        release_reason = ReleaseReason::Disconnect;
                         client_gone = true;
                     }
                     Ok(ClientEvent::Error(error)) => {
                         eprintln!("client read error: {error}");
+                        release_reason = ReleaseReason::Disconnect;
                         client_gone = true;
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         eprintln!("client reader stopped");
+                        release_reason = ReleaseReason::Disconnect;
                         client_gone = true;
                     }
                 }
@@ -1024,9 +1161,11 @@ fn stream_frames<C: SessionController>(
                                     MediaHeader::new(msg_type, 0, 0),
                                     payload,
                                 )?;
-                                writer
-                                    .write_all(&packet)
-                                    .context("failed to send parameter sets to tablet")?;
+                                if let Err(error) = writer.write_all(&packet) {
+                                    release_reason = disconnected_or_bye(rx);
+                                    return Err(error)
+                                        .context("failed to send parameter sets to tablet");
+                                }
                                 bytes_sent += packet.len() as u64;
                             }
                             sent_sps = Some(sps);
@@ -1099,6 +1238,7 @@ fn stream_frames<C: SessionController>(
                         encode_media_message(MediaHeader::new(MSG_FRAME, flags, pts_us), &payload)?;
                     if let Err(error) = writer.write_all(&packet) {
                         eprintln!("tablet disconnected while sending: {error}");
+                        release_reason = disconnected_or_bye(rx);
                         break;
                     }
                     let sent_at = Instant::now();
@@ -1194,6 +1334,20 @@ fn stream_frames<C: SessionController>(
                     lat_max,
                     COLOR_LOG_LABEL
                 );
+                if let Some(input) = &input_session {
+                    let snapshot = input.snapshot_interval();
+                    eprintln!(
+                        "input stats: session={} events={} accepted={} rejected={} dropped={} suppressed_touch={} input_latency_avg_ms={:.2} input_latency_max_ms={:.2}",
+                        session_id,
+                        snapshot.counters.events,
+                        snapshot.counters.accepted,
+                        snapshot.counters.rejected,
+                        snapshot.counters.dropped,
+                        snapshot.counters.suppressed_touch,
+                        snapshot.latency_avg_ms,
+                        snapshot.latency_max_ms,
+                    );
+                }
                 let metrics = SessionMetrics {
                     timestamp: unix_now_f64(),
                     session_id: session_id.to_string(),
@@ -1310,6 +1464,28 @@ fn stream_frames<C: SessionController>(
         record_session_metrics(controller, &final_metrics);
         Ok(())
     })();
+
+    // ---- Input teardown first: press-release + summary before video teardown ----
+    if let Some(input) = input_session.take() {
+        let (contacts, totals) = input.finish(release_reason);
+        eprintln!(
+            "input: released session={} contacts={} reason={}",
+            session_id,
+            contacts,
+            release_reason.as_str()
+        );
+        eprintln!(
+            "input summary: session={} events={} accepted={} rejected={} dropped={} suppressed_touch={} input_latency_avg_ms={:.2} input_latency_max_ms={:.2}",
+            session_id,
+            totals.counters.events,
+            totals.counters.accepted,
+            totals.counters.rejected,
+            totals.counters.dropped,
+            totals.counters.suppressed_touch,
+            totals.latency_avg_ms,
+            totals.latency_max_ms,
+        );
+    }
 
     // ---- Teardown on every path ----
     capture_stop.store(true, Ordering::SeqCst);

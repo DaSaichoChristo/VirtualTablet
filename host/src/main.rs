@@ -15,6 +15,9 @@ use vt_host::encoder::{
     record_to_file, spawn_raw_encoder_to_file, EncodeConfig, EncoderKind, InputMode,
 };
 use vt_host::hyprland::{self, Hyprland};
+use vt_host::input::{
+    ForceNoInput, InputConfig, InputGeometry, InputHost, InputSink, InputSwitch, PalmRejection,
+};
 use vt_host::mode::{self, ModePolicy, ResolutionMode, SelectedMode};
 use vt_host::protocol::{random_hex, DeviceInfo};
 use vt_host::server::{
@@ -27,7 +30,7 @@ use vt_host::state::{self, HostLifecycle, HostLock, HostState, SessionMetrics, S
 #[command(
     name = "vt-host",
     version,
-    about = "Virtual Tablet host (M3: daily-use hardening, negotiation, stats, packaging)"
+    about = "Virtual Tablet host (M4: touch/stylus input over the existing video stream)"
 )]
 struct Cli {
     /// ADB executable to use
@@ -100,6 +103,41 @@ impl ModeChoice {
             ModeChoice::Auto => ResolutionMode::Auto,
             ModeChoice::Native => ResolutionMode::Native,
             ModeChoice::Fixed => ResolutionMode::Fixed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum InputChoice {
+    Auto,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum InputSinkChoice {
+    Auto,
+    Fake,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PalmRejectionChoice {
+    Pen,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ForceNoInputChoice {
+    Touch,
+    Pen,
+    All,
+}
+
+impl ForceNoInputChoice {
+    fn into_force(self) -> ForceNoInput {
+        match self {
+            ForceNoInputChoice::Touch => ForceNoInput::Touch,
+            ForceNoInputChoice::Pen => ForceNoInput::Pen,
+            ForceNoInputChoice::All => ForceNoInput::All,
         }
     }
 }
@@ -293,6 +331,31 @@ struct StartArgs {
     /// (opened/truncated 0600 once per host run; never contains the auth token)
     #[arg(long, value_name = "PATH")]
     stats_file: Option<PathBuf>,
+
+    /// Input backend mode: auto probes real backends; off disables all input
+    #[arg(long, value_enum, default_value_t = InputChoice::Auto)]
+    input: InputChoice,
+
+    /// Input sink: auto uses real backends; fake logs deterministic actions only
+    #[arg(long, value_enum, default_value_t = InputSinkChoice::Auto)]
+    input_sink: InputSinkChoice,
+
+    /// Required with --input-sink fake: JSONL action log path (created 0600)
+    #[arg(long, value_name = "PATH")]
+    input_log: Option<PathBuf>,
+
+    /// Host palm rejection policy: pen-priority or off
+    #[arg(long, value_enum, default_value_t = PalmRejectionChoice::Pen)]
+    palm_rejection: PalmRejectionChoice,
+
+    /// Settling guard after pen up/cancel in milliseconds (0..=2000)
+    #[arg(long, default_value_t = 150)]
+    palm_guard_ms: u32,
+
+    /// Deterministic test override: force touch, pen, or all input backends
+    /// unavailable (distinct from --input off; video still streams)
+    #[arg(long, value_enum, value_name = "touch|pen|all")]
+    force_no_input: Option<ForceNoInputChoice>,
 
     /// Enable extra per-frame/per-NAL tracing on stderr (logs stay concise by default)
     #[arg(long)]
@@ -978,6 +1041,7 @@ impl SessionController for HostSessionController<'_> {
             };
         }
 
+        let mut owned_output_name: Option<String> = None;
         let (capture, source_label) = if self.live {
             let desired_mode = hyprland::format_mode(selected.width, selected.height, selected.fps);
             let current_mode = self.lifecycle.state.mode.clone();
@@ -1005,15 +1069,34 @@ impl SessionController for HostSessionController<'_> {
                 fps: selected.fps,
                 overlay_cursor: true,
             };
+            owned_output_name = Some(output_name.clone());
             (Some(capture), format!("hyprland/{output_name}"))
         } else {
             (None, base.source_label.clone())
+        };
+
+        let input_geometry = if let Some(name) = &owned_output_name {
+            let monitors = self
+                .lifecycle
+                .hypr()
+                .list_monitors()
+                .unwrap_or_else(|_| Vec::new());
+            let (geometry, mismatch) =
+                InputGeometry::resolve_for_output(&monitors, name, selected.width, selected.height);
+            if let Some(detail) = mismatch {
+                eprintln!("input: geometry mismatch output={} {}", name, detail);
+            }
+            geometry
+        } else {
+            InputGeometry::synthetic(selected.width, selected.height)
         };
 
         Ok(SessionPlan {
             encode,
             capture,
             source_label,
+            input_geometry,
+            output_name: owned_output_name,
         })
     }
 
@@ -1051,6 +1134,33 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         target_fps: args.target_fps,
     };
     policy.validate()?;
+    let force_no_input = match args.force_no_input {
+        Some(choice) => choice.into_force(),
+        None => match std::env::var("VT_FAKE_NO_INPUT") {
+            Ok(value) if !value.is_empty() => ForceNoInput::parse(&value).ok_or_else(|| {
+                anyhow::anyhow!("VT_FAKE_NO_INPUT must be touch, pen, or all (got `{value}`)")
+            })?,
+            _ => ForceNoInput::None,
+        },
+    };
+    let input_config = InputConfig {
+        input: match args.input {
+            InputChoice::Auto => InputSwitch::Auto,
+            InputChoice::Off => InputSwitch::Off,
+        },
+        sink: match args.input_sink {
+            InputSinkChoice::Auto => InputSink::Auto,
+            InputSinkChoice::Fake => InputSink::Fake,
+        },
+        log: args.input_log.clone(),
+        palm_rejection: match args.palm_rejection {
+            PalmRejectionChoice::Pen => PalmRejection::Pen,
+            PalmRejectionChoice::Off => PalmRejection::Off,
+        },
+        palm_guard_ms: args.palm_guard_ms as u64,
+        force_no_input,
+    };
+    input_config.validate()?;
 
     signals::install()?;
     let lock = HostLock::acquire(dir)?;
@@ -1073,6 +1183,10 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         server::prepare_stats_file(path)
             .with_context(|| format!("invalid --stats-file {}", path.display()))?;
     }
+
+    // Probe/initialize input after lock/stale/stats prep and before any
+    // output/tunnel/ADB side effects. Probe failure degrades to video-only.
+    let input_host = Arc::new(InputHost::initialize(input_config)?);
 
     let listener = bind_listener(args.port)?;
     let port = listener.local_addr()?.port();
@@ -1123,7 +1237,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
     );
 
     println!(
-        "Virtual Tablet host — M3 daily-use hardening (v{})",
+        "Virtual Tablet host — M4 touch and stylus input (v{})",
         env!("CARGO_PKG_VERSION")
     );
     println!(
@@ -1214,6 +1328,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         stats_interval: Duration::from_secs(args.stats_interval as u64),
         stats_file: args.stats_file.clone(),
         verbose: args.verbose,
+        input: input_host.clone(),
     };
 
     let mut adb_link: Option<AdbLink> = None;
@@ -1271,7 +1386,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         "startup: ready (waiting for hello; negotiation happens after hello and before stream_start)"
     );
 
-    {
+    let server_result = {
         let mut controller = HostSessionController {
             lifecycle: &mut lifecycle,
             policy,
@@ -1279,8 +1394,13 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
             adb_link,
         };
         server::run_server_with_controller(listener, &config, signals::stop_flag(), &mut controller)
-    }
-    // `lifecycle` drops here and removes tunnel, exact output and state, then lock.
+    };
+    // Input backend devices are released/destroyed before M3 output/tunnel/
+    // state cleanup runs, then the lock is released.
+    drop(config);
+    drop(input_host);
+    drop(lifecycle);
+    server_result
 }
 
 fn status_metrics_suffix(metrics: Option<&SessionMetrics>) -> String {

@@ -11,6 +11,8 @@ import dev.virtualtablet.protocol.MSG_PPS
 import dev.virtualtablet.protocol.MSG_SPS
 import dev.virtualtablet.protocol.PROTOCOL_VERSION
 import dev.virtualtablet.protocol.Wire
+import dev.virtualtablet.input.ConnectionWriter
+import dev.virtualtablet.input.InputGrant
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -63,6 +65,8 @@ interface StreamListener {
     fun onStreamStarted(width: Int, height: Int, fps: Int, decoderName: String, sessionId: String?)
     fun onStats(stats: StreamStats)
     fun onFatal(message: String)
+    /** Host granted (or, with null, revoked due to connection end) M4 input. */
+    fun onInputGranted(grant: InputGrant?) {}
 }
 
 private data class Frame(val data: ByteArray, val keyframe: Boolean, val arrivalUs: Long)
@@ -71,7 +75,8 @@ private data class StreamStartInfo(
     val height: Int,
     val fps: Int,
     val sessionId: String?,
-    val colorDescription: String?
+    val colorDescription: String?,
+    val input: InputGrant?
 )
 private class FatalSessionException(message: String) : Exception(message)
 
@@ -101,6 +106,9 @@ class StreamSession(
     private val keyframePending = AtomicBoolean(false)
     @Volatile
     private var keyframeSender: (() -> Unit)? = null
+
+    /** Thread-safe writer handle shared with InputSender for the active connection. */
+    val connectionWriter = ConnectionWriter()
 
     /** Report a waiting-screen status line that always includes port and last error. */
     private fun reportWaiting(status: String) {
@@ -203,6 +211,7 @@ class StreamSession(
         connection.tcpNoDelay = true
         socket = connection
         lastSessionId = null
+        var inputAnnounced = false
         try {
             connection.connect(InetSocketAddress("127.0.0.1", port), 1000)
             // Bound every blocking read so a host that accepts TCP but then goes
@@ -213,13 +222,9 @@ class StreamSession(
             connection.soTimeout = HANDSHAKE_TIMEOUT_MS
 
             val output = BufferedOutputStream(connection.getOutputStream(), 16 * 1024)
-            val outputLock = Any()
+            connectionWriter.attach(output)
             fun sendJson(json: JSONObject) {
-                val bytes = (json.toString() + "\n").toByteArray(Charsets.UTF_8)
-                synchronized(outputLock) {
-                    output.write(bytes)
-                    output.flush()
-                }
+                connectionWriter.writeJson(json)
             }
 
             val input = DataInputStream(BufferedInputStream(connection.getInputStream(), 64 * 1024))
@@ -231,6 +236,10 @@ class StreamSession(
             lastSessionId = start.sessionId
             reportWaiting("${start.width}×${start.height}@${start.fps} — configuring decoder…")
             sendJson(JSONObject().put("type", "ready"))
+            if (start.input != null) {
+                inputAnnounced = true
+                listener.onInputGranted(start.input)
+            }
 
             // The host sends SPS and PPS before any access unit.
             var sps: ByteArray? = null
@@ -364,6 +373,8 @@ class StreamSession(
                 stopAndRelease(codec)
             }
         } finally {
+            connectionWriter.detach()
+            if (inputAnnounced) listener.onInputGranted(null)
             if (socket === connection) socket = null
             closeQuietly(connection)
         }
@@ -399,6 +410,34 @@ class StreamSession(
             .put("token", token)
             .put("device", deviceJson)
             .put("codecs", JSONArray().put("h264"))
+            .put(
+                "input",
+                JSONObject()
+                    .put("version", 1)
+                    .put("touch", true)
+                    .put("pen", true)
+                    .put("max_contacts", 10)
+            )
+    }
+
+    private fun parseInputGrant(input: JSONObject?): InputGrant? {
+        if (input == null) return null
+        if (input.optInt("version", -1) != 1) return null
+        val coordinateSpace = input.optString("coordinate_space", "video_content")
+        if (coordinateSpace != "video_content") return null
+        val touch = input.optBoolean("touch", false)
+        val pen = input.optBoolean("pen", false)
+        val eraser = pen && input.optBoolean("eraser", false)
+        if (!touch && !pen) return null
+        val maxContacts = input.optInt("max_contacts", 10).coerceIn(1, 10)
+        return InputGrant(
+            version = 1,
+            touch = touch,
+            pen = pen,
+            eraser = eraser,
+            maxContacts = maxContacts,
+            coordinateSpace = coordinateSpace
+        )
     }
 
     private fun readStreamStart(input: DataInputStream): StreamStartInfo {
@@ -432,7 +471,10 @@ class StreamSession(
                             color.optString(it, "?")
                         }
                     }
-                    return StreamStartInfo(width, height, fps, sessionId, colorDescription)
+                    val inputGrant = parseInputGrant(json.optJSONObject("input"))
+                    return StreamStartInfo(
+                        width, height, fps, sessionId, colorDescription, inputGrant
+                    )
                 }
 
                 "error" -> throwHostError(json)

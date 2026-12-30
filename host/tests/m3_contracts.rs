@@ -201,6 +201,7 @@ fn hello(token: &str, device: DeviceInfo) -> String {
         token: token.to_string(),
         device,
         codecs: vec!["h264".to_string()],
+        input: None,
     })
     .unwrap()
 }

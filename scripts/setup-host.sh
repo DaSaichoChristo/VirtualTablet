@@ -11,7 +11,7 @@ usage() {
   cat <<'EOF'
 Usage: scripts/setup-host.sh [--help]
 
-Read-only host prerequisite check for Virtual Tablet M3. Prints per-tool
+Read-only host prerequisite check for Virtual Tablet M4. Prints per-tool
 status and actionable install guidance. Never runs sudo, package managers, or
 modifies the system.
 
@@ -22,6 +22,7 @@ Checked:
   - hyprctl/Hyprland 0.57.2+
   - adb (android-tools)
   - JDK 17
+  - /dev/uinput writability/group guidance for real M4 input (warn only)
   - Android SDK platform 35 and build-tools 35 (ANDROID_HOME or ~/Android/Sdk)
 
 Exit codes: 0 ready; 1 missing/incompatible prerequisite; 2 usage error.
@@ -144,6 +145,21 @@ if command -v java >/dev/null 2>&1; then
 else
   miss "java not found in PATH"
   guidance "install JDK 17 (e.g. openjdk-17 / jdk17-openjdk / temurin-17)"
+fi
+
+# ---------------------------------------------------------------------------
+# /dev/uinput for real touch/stylus input (M4; optional for video/fake sink)
+# ---------------------------------------------------------------------------
+if [[ -e /dev/uinput ]]; then
+  if [[ -w /dev/uinput ]]; then
+    ok "/dev/uinput writable for M4 input devices"
+  else
+    warn "/dev/uinput exists but is not writable by $(id -un); real touch/stylus input will be unavailable"
+    guidance "load the uinput module (e.g. /etc/modules-load.d/uinput.conf -> uinput), add udev rule KERNEL==\"uinput\", SUBSYSTEM==\"misc\", GROUP=\"input\", MODE=\"0660\", add the user to group input, then re-login; never run vt-host as root (fake sink/video-only still work)"
+  fi
+else
+  warn "/dev/uinput not present; real touch/stylus input will be unavailable (video-only/fake sink still work)"
+  guidance "load the uinput kernel module and install the udev rule KERNEL==\"uinput\", SUBSYSTEM==\"misc\", GROUP=\"input\", MODE=\"0660\" plus user membership in group input"
 fi
 
 # ---------------------------------------------------------------------------

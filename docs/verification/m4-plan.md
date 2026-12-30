@@ -148,6 +148,12 @@ the explicitly separated operator pre-steps (as in M3).
     fields;
   - `stream_start` optional `input` object; video markers (`stream:`,
     `stream summary:`, `stream_start:`, encoder/capture/cleanup) unchanged.
+  - latency instrumentation: `input_latency_avg_ms`/`input_latency_max_ms`
+    measure **host reader-thread line receipt → backend action completion**
+    (fake sink action write included), reported per interval and session in
+    `input stats`/`input summary`; acceptance reports the actual values
+    honestly against targets avg ≤10 ms/max ≤50 ms (outliers/WARN recorded, not
+    hidden) and does not alter the video `capture_to_send` path.
 - Android instrumentation: `VTInput` logcat marker for input enable/disable
   (reason, granted tools, max_contacts, content rect), content-rect changes,
   cancel/release summary, periodic counters/latency (no per-move info spam),

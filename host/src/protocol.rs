@@ -5,9 +5,10 @@
 //! Host -> client: 16-byte little-endian binary frames containing JSON control
 //! messages or H.264 NAL units / access units.
 
+pub use crate::input::protocol::{InputGrant, InputMessage, InputRequest};
 use anyhow::{bail, Result};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -145,6 +146,13 @@ pub enum ClientMessage {
         device: DeviceInfo,
         #[serde(default)]
         codecs: Vec<String>,
+        /// Optional M4 input capability request (top-level `hello.input`).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_input_request"
+        )]
+        input: Option<InputRequest>,
     },
     Ready,
     RequestKeyframe,
@@ -159,6 +167,18 @@ pub enum ClientMessage {
         codec: String,
     },
     Bye,
+    /// M4 touch/stylus input (newline JSON, flat fields plus `type:"input"`).
+    Input(InputMessage),
+}
+
+fn deserialize_input_request<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<InputRequest>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(InputRequest::parse_lenient(&value))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -213,6 +233,7 @@ impl ColorInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum HostMessage {
     StreamStart {
         protocol: u32,
@@ -226,6 +247,10 @@ pub enum HostMessage {
         gop_frames: u32,
         color: ColorInfo,
         source: String,
+        /// Optional M4 input grant (only when the client requested it and the
+        /// host can provide at least one tool).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<InputGrant>,
     },
     Error {
         code: String,
@@ -295,6 +320,7 @@ mod tests {
                     preferred_refresh_rate: 60.0,
                 },
                 codecs: vec!["h264".to_string()],
+                input: None,
             },
             ClientMessage::Ready,
             ClientMessage::RequestKeyframe,
@@ -308,6 +334,18 @@ mod tests {
                 codec: "c2.mtk.avc.decoder".to_string(),
             },
             ClientMessage::Bye,
+            ClientMessage::Input(InputMessage {
+                tool: crate::input::protocol::InputTool::Pen,
+                phase: crate::input::protocol::InputPhase::Down,
+                contact: 0,
+                x: 0.25,
+                y: 0.75,
+                pressure: 0.42,
+                tilt_x: -12.5,
+                tilt_y: 8.0,
+                timestamp_us: 123457000,
+                modifiers: vec!["shift".to_string()],
+            }),
         ];
 
         for original in messages {
@@ -338,6 +376,7 @@ mod tests {
                 token: "aa".to_string(),
                 device: DeviceInfo::default(),
                 codecs: Vec::new(),
+                input: None,
             }
         );
     }
@@ -352,6 +391,7 @@ mod tests {
                 token: String::new(),
                 device: DeviceInfo::default(),
                 codecs: Vec::new(),
+                input: None,
             }
         );
     }
@@ -375,6 +415,7 @@ mod tests {
                 preferred_refresh_rate: 60.0,
             },
             codecs: vec!["h264".to_string()],
+            input: None,
         })
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
@@ -407,6 +448,7 @@ mod tests {
             gop_frames: 60,
             color: ColorInfo::bt709_limited(),
             source: "test-pattern".to_string(),
+            input: None,
         };
         let packet = encode_host_message(&start).unwrap();
         let mut raw = [0u8; MEDIA_HEADER_SIZE];
@@ -433,6 +475,120 @@ mod tests {
         assert_eq!(value.len(), 32);
         assert!(value.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(random_hex(16), random_hex(16));
+    }
+
+    #[test]
+    fn hello_input_and_stream_start_input_round_trip() {
+        let hello = ClientMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            token: "aa".to_string(),
+            device: DeviceInfo::default(),
+            codecs: vec!["h264".to_string()],
+            input: Some(InputRequest {
+                version: 1,
+                touch: true,
+                pen: true,
+                max_contacts: 7,
+            }),
+        };
+        let line = encode_client_line(&hello).unwrap();
+        let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(value["type"], "hello");
+        assert_eq!(value["input"]["version"], 1);
+        assert_eq!(value["input"]["max_contacts"], 7);
+        assert_eq!(decode_client_line(line.trim_end()).unwrap(), hello);
+
+        // Invalid hello.input is ignored rather than failing the hello.
+        let raw =
+            r#"{"type":"hello","protocol":1,"token":"aa","input":{"version":"bad","touch":true}}"#;
+        let parsed = decode_client_line(raw).unwrap();
+        match parsed {
+            ClientMessage::Hello { input, .. } => assert!(input.is_none()),
+            other => panic!("expected hello, got {other:?}"),
+        }
+
+        let grant = InputGrant {
+            version: 1,
+            touch: true,
+            pen: true,
+            eraser: true,
+            max_contacts: 5,
+            coordinate_space: "video_content".to_string(),
+        };
+        let start = HostMessage::StreamStart {
+            protocol: PROTOCOL_VERSION,
+            session_id: "abc123".to_string(),
+            codec: "h264".to_string(),
+            profile: "main".to_string(),
+            width: 1920,
+            height: 1200,
+            fps: 60,
+            bitrate: 12_000_000,
+            gop_frames: 60,
+            color: ColorInfo::bt709_limited(),
+            source: "test-pattern".to_string(),
+            input: Some(grant),
+        };
+        let packet = encode_host_message(&start).unwrap();
+        let parsed: HostMessage = serde_json::from_slice(&packet[MEDIA_HEADER_SIZE..]).unwrap();
+        assert_eq!(parsed, start);
+
+        // StreamStart without input omits the field entirely.
+        let start_none = HostMessage::StreamStart {
+            protocol: PROTOCOL_VERSION,
+            session_id: "abc".to_string(),
+            codec: "h264".to_string(),
+            profile: "main".to_string(),
+            width: 320,
+            height: 240,
+            fps: 10,
+            bitrate: 400_000,
+            gop_frames: 10,
+            color: ColorInfo::bt709_limited(),
+            source: "test-pattern".to_string(),
+            input: None,
+        };
+        let packet = encode_host_message(&start_none).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&packet[MEDIA_HEADER_SIZE..]).unwrap();
+        assert!(value.get("input").is_none());
+    }
+
+    #[test]
+    fn input_message_round_trip_and_defaults() {
+        let raw = r#"{"type":"input","tool":"touch","phase":"down","contact":0,"x":0.5,"y":0.25}"#;
+        let parsed = decode_client_line(raw).unwrap();
+        match parsed {
+            ClientMessage::Input(message) => {
+                assert_eq!(message.pressure, 0.0);
+                assert_eq!(message.tilt_x, 0.0);
+                assert_eq!(message.tilt_y, 0.0);
+                assert_eq!(message.timestamp_us, 0);
+                assert!(message.modifiers.is_empty());
+            }
+            other => panic!("expected input, got {other:?}"),
+        }
+        let line = encode_client_line(&ClientMessage::Input(InputMessage {
+            tool: crate::input::protocol::InputTool::Pen,
+            phase: crate::input::protocol::InputPhase::Hover,
+            contact: 0,
+            x: 0.25,
+            y: 0.75,
+            pressure: 0.0,
+            tilt_x: -12.5,
+            tilt_y: 8.0,
+            timestamp_us: 123456900,
+            modifiers: Vec::new(),
+        }))
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(value["type"], "input");
+        assert_eq!(value["tool"], "pen");
+        assert_eq!(value["phase"], "hover");
+        assert_eq!(
+            decode_client_line(line.trim_end()).unwrap(),
+            decode_client_line(line.trim_end()).unwrap()
+        );
     }
 
     #[test]

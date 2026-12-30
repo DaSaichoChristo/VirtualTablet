@@ -1,6 +1,6 @@
 [package]
 name = "vt-host"
-version = "0.3.0-m3"
+version = "0.4.0-m4"
 edition = "2021"
 description = "Virtual Tablet host: streams a virtual display to an Android tablet over USB"
 publish = false
