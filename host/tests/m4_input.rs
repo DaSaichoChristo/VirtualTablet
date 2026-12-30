@@ -626,6 +626,166 @@ fn input_off_omits_grant_and_video_still_streams() {
 }
 
 #[test]
+fn force_no_input_reports_unavailable_and_keeps_video_streaming() {
+    for (mode, expect_touch, expect_pen) in [
+        ("all", false, false),
+        ("touch", false, true),
+        ("pen", true, false),
+    ] {
+        let tmp = TempDir::new(&format!("force-{mode}"));
+        let runtime = tmp.path.join("runtime");
+        let log_path = tmp.path.join("host.log");
+        let actions_path = tmp.path.join("actions.jsonl");
+        let actions_arg = actions_path.to_string_lossy().to_string();
+        let args = base_args(
+            &tmp,
+            &runtime,
+            &log_path,
+            &[
+                "--input-sink",
+                "fake",
+                "--input-log",
+                actions_arg.as_str(),
+                "--palm-guard-ms",
+                "0",
+                "--force-no-input",
+                mode,
+                "--once",
+                "--seconds",
+                "3",
+            ],
+        );
+        let mut child = spawn_host(&args, &log_path);
+        let (token, port, initial_log) = wait_ready(&log_path, &mut child);
+
+        let backend_line = initial_log
+            .lines()
+            .find(|line| line.starts_with("input: backend "))
+            .unwrap_or_else(|| panic!("backend line missing for {mode}:\n{initial_log}"));
+        assert!(
+            !backend_line.contains("status=disabled"),
+            "force-no-input is not --input off: {backend_line}"
+        );
+        if expect_touch {
+            assert!(
+                backend_line.contains("touch=hyprland-pointer"),
+                "{backend_line}"
+            );
+        } else {
+            assert!(backend_line.contains("touch=unavailable"), "{backend_line}");
+        }
+        if expect_pen {
+            assert!(
+                backend_line.contains("pen=uinput-tablet eraser=yes"),
+                "{backend_line}"
+            );
+        } else {
+            assert!(
+                backend_line.contains("pen=unavailable eraser=no"),
+                "{backend_line}"
+            );
+        }
+        if expect_touch || expect_pen {
+            assert!(
+                backend_line.contains("status=ready"),
+                "partial force should stay ready: {backend_line}"
+            );
+        } else {
+            assert!(
+                backend_line.contains("status=unavailable"),
+                "{backend_line}"
+            );
+        }
+
+        let mut stream = connect(port);
+        send(
+            &mut stream,
+            &hello_line(&token, Some(request(true, true, 10))),
+        );
+        let (_session_id, grant) = read_stream_start(&mut stream);
+        if !expect_touch && !expect_pen {
+            assert!(grant.is_none(), "force all must omit the grant");
+        } else {
+            let grant = grant.expect("partial force should still grant the available tool");
+            assert_eq!(grant.touch, expect_touch, "mode={mode}");
+            assert_eq!(grant.pen, expect_pen, "mode={mode}");
+            assert_eq!(grant.eraser, expect_pen, "mode={mode}");
+        }
+        send(
+            &mut stream,
+            &encode_client_line(&ClientMessage::Ready).unwrap(),
+        );
+        // Send an input line for each tool; only granted tools may act.
+        for line in [
+            r#"{"type":"input","tool":"touch","phase":"down","contact":0,"x":0.5,"y":0.5}"#,
+            r#"{"type":"input","tool":"pen","phase":"hover","contact":0,"x":0.5,"y":0.5}"#,
+        ] {
+            send(&mut stream, &input_line(line));
+        }
+        let mut saw_frame = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match read_message(&mut stream) {
+                Ok((3, payload)) if !payload.is_empty() => {
+                    saw_frame = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_frame,
+            "video must still stream with force-no-input={mode}"
+        );
+
+        send(
+            &mut stream,
+            &encode_client_line(&ClientMessage::Bye).unwrap(),
+        );
+        drop(stream);
+        let status = wait_child(&mut child, Duration::from_secs(10));
+        let log = read_optional(&log_path);
+        assert_eq!(status.code(), Some(0), "mode={mode} log:\n{log}");
+        let actions = read_actions(&actions_path);
+        if !expect_touch && !expect_pen {
+            assert!(
+                actions.is_empty(),
+                "force all produced actions: {actions:?}"
+            );
+            assert!(!log.contains("input: session "), "log:\n{log}");
+        } else if expect_pen {
+            assert!(
+                actions.iter().any(|a| a["action"] == "tablet"
+                    && a["tool"] == "pen"
+                    && a["phase"] == "hover"
+                    && a["mapping"] == "output"
+                    && a["x"] == 160
+                    && a["y"] == 120),
+                "mode={mode} actions: {actions:?}"
+            );
+            assert!(
+                !actions.iter().any(|a| a["action"] == "pointer_move"),
+                "touch must be unavailable: {actions:?}"
+            );
+        } else {
+            assert!(
+                actions
+                    .iter()
+                    .any(|a| a["action"] == "pointer_move" && a["x"] == 160 && a["y"] == 120),
+                "mode={mode} actions: {actions:?}"
+            );
+            assert!(
+                !actions.iter().any(|a| a["action"] == "tablet"),
+                "pen must be unavailable: {actions:?}"
+            );
+        }
+        let mode_bits = fs::metadata(&actions_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_bits, 0o600, "action log mode {mode_bits:o}");
+    }
+}
+
+#[test]
 fn disconnect_releases_all_and_reconnect_starts_fresh() {
     let tmp = TempDir::new("disconnect");
     let runtime = tmp.path.join("runtime");

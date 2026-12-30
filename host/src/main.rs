@@ -16,7 +16,7 @@ use vt_host::encoder::{
 };
 use vt_host::hyprland::{self, Hyprland};
 use vt_host::input::{
-    InputConfig, InputGeometry, InputHost, InputSink, InputSwitch, PalmRejection,
+    ForceNoInput, InputConfig, InputGeometry, InputHost, InputSink, InputSwitch, PalmRejection,
 };
 use vt_host::mode::{self, ModePolicy, ResolutionMode, SelectedMode};
 use vt_host::protocol::{random_hex, DeviceInfo};
@@ -123,6 +123,23 @@ enum InputSinkChoice {
 enum PalmRejectionChoice {
     Pen,
     Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ForceNoInputChoice {
+    Touch,
+    Pen,
+    All,
+}
+
+impl ForceNoInputChoice {
+    fn into_force(self) -> ForceNoInput {
+        match self {
+            ForceNoInputChoice::Touch => ForceNoInput::Touch,
+            ForceNoInputChoice::Pen => ForceNoInput::Pen,
+            ForceNoInputChoice::All => ForceNoInput::All,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -334,6 +351,11 @@ struct StartArgs {
     /// Settling guard after pen up/cancel in milliseconds (0..=2000)
     #[arg(long, default_value_t = 150)]
     palm_guard_ms: u32,
+
+    /// Deterministic test override: force touch, pen, or all input backends
+    /// unavailable (distinct from --input off; video still streams)
+    #[arg(long, value_enum, value_name = "touch|pen|all")]
+    force_no_input: Option<ForceNoInputChoice>,
 
     /// Enable extra per-frame/per-NAL tracing on stderr (logs stay concise by default)
     #[arg(long)]
@@ -1112,6 +1134,15 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         target_fps: args.target_fps,
     };
     policy.validate()?;
+    let force_no_input = match args.force_no_input {
+        Some(choice) => choice.into_force(),
+        None => match std::env::var("VT_FAKE_NO_INPUT") {
+            Ok(value) if !value.is_empty() => ForceNoInput::parse(&value).ok_or_else(|| {
+                anyhow::anyhow!("VT_FAKE_NO_INPUT must be touch, pen, or all (got `{value}`)")
+            })?,
+            _ => ForceNoInput::None,
+        },
+    };
     let input_config = InputConfig {
         input: match args.input {
             InputChoice::Auto => InputSwitch::Auto,
@@ -1127,6 +1158,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
             PalmRejectionChoice::Off => PalmRejection::Off,
         },
         palm_guard_ms: args.palm_guard_ms as u64,
+        force_no_input,
     };
     input_config.validate()?;
 

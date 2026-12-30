@@ -20,7 +20,9 @@ pub use geometry::{
     normalize_view_point, normalize_view_point_clamped, ContentRect, InputGeometry, LayoutBounds,
     PenMapping, Rect, Size,
 };
-pub use host::{log_backend_line, InputConfig, InputHost, InputSink, InputSwitch, PalmRejection};
+pub use host::{
+    log_backend_line, ForceNoInput, InputConfig, InputHost, InputSink, InputSwitch, PalmRejection,
+};
 pub use protocol::{
     negotiate_input, scale_pressure, scale_tilt, validate_input, InputAvailability, InputGrant,
     InputMessage, InputPhase, InputRequest, InputTool, Modifier, ValidatedInput, COORDINATE_SPACE,

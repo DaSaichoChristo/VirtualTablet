@@ -12,9 +12,44 @@ low-latency virtual second monitor over a USB-C cable.
 - **Protocol:** versioned framing documented in [`protocol/README.md`](protocol/README.md).
   M3 adds optional `hello.device` physical-mode/refresh capabilities without
   changing protocol v1 framing.
-- **Version:** `0.3.0-m3` (host binary, Android APK, README, dist manifest).
+- **Version:** `0.4.0-m4` (host binary, Android APK, README, dist manifest).
 
-## Status: M3 — daily-use hardening
+## Status: M4 — touch and stylus input
+
+M4 adds touch, active-stylus, and eraser input over the existing client → host
+JSON channel without changing video framing or protocol version 1. Touch maps
+to the Hyprland pointer on the owned `vt-*` output; stylus pressure/tilt/hover
+maps to an ephemeral host-run-scoped uinput tablet. Input is negotiated through
+optional `hello.input` / `stream_start.input` fields and is never required for
+streaming (see `protocol/README.md` and `docs/m4-architecture.md`).
+
+Host input flags on `start`:
+
+- `--input auto|off` (default `auto`): `off` is a hard disable (no probe, no
+  grant, no actions, no real input device). Probe failures degrade to
+  video-only.
+- `--input-sink auto|fake` and `--input-log PATH`: `fake` never opens
+  `/dev/uinput` or the Hyprland IPC pointer path; it writes deterministic JSONL
+  actions (`pointer_move`, `pointer_button`, `modifiers`, `tablet`,
+  `release_all`) to `PATH` (created/truncated `0600`).
+- `--palm-rejection pen|off` (default `pen`) and `--palm-guard-ms N` (default
+  `150`, range `0..=2000`): pen-priority palm suppression with settling guard.
+- `--force-no-input touch|pen|all` (or `VT_FAKE_NO_INPUT=touch|pen|all`):
+  deterministic backend-unavailable simulation, distinct from `--input off`.
+  Logs `input: backend ... touch=unavailable pen=unavailable ...`, omits or
+  narrows the grant, creates no device for the forced backend, and still
+  streams video.
+- Fake-sink geometry for `--source test-pattern --no-adb` is pinned at virtual
+  origin `0,0` with the negotiated stream `width x height` and scale `1`
+  (pen mapping `output`); see `docs/m4-findings.md`. This makes
+  `pointer_move`/`tablet` coordinates exact and assertable in device-free
+  tests.
+
+Input devices require `/dev/uinput` writable by the desktop user (never run
+the host as root). See `scripts/setup-host.sh` for the read-only prerequisite
+check and udev/module/group guidance.
+
+### M3 daily-use hardening (base)
 
 Working end to end on the real tablet (XP-Pen Magic Note Pad, Android 14) plus
 device-free loopback/safety tests:
@@ -73,6 +108,12 @@ M2/M1 measurements are in [`docs/m1-findings.md`](docs/m1-findings.md) and
 - Android tablet (Android 11+, API 30+) with USB debugging enabled and
   authorized. Use a **data-capable** USB cable; charge-only cables do not
   enumerate.
+- For real touch/stylus input: `/dev/uinput` writable by the desktop user
+  (e.g. `uinput` module loaded, udev rule
+  `KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660"`, user in
+  the `input` group and re-logged in) and a Hyprland IPC socket under
+  `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/`. Do not run the host
+  as root; fake-sink runs need neither.
 
 Run the read-only prerequisite check (no sudo/apt/network/device changes):
 
@@ -240,6 +281,30 @@ ffprobe -v error -select_streams v:0 -count_frames \
   `tunnel restored:`, `app relaunched:`. `color=bt709/tv` appears on
   `stream_start:`, `streaming`, periodic `stream:`, and `stream summary:`.
 
+## Touch and stylus input (M4)
+
+```sh
+# Deterministic device-free input test (never moves the real cursor)
+./target/release/vt-host start --source test-pattern --no-adb \
+  --input-sink fake --input-log /tmp/vt-actions.jsonl
+
+# Deterministic capability fallback (video still streams, no input grant)
+./target/release/vt-host start --source test-pattern --no-adb \
+  --input-sink fake --input-log /tmp/vt-actions.jsonl --force-no-input all
+
+# Hard disable (user-level; distinct from probe/forced unavailability)
+./target/release/vt-host start --input off
+```
+
+Input markers on stderr: `input: backend ...`, `input: session ...`,
+`input: pen mapping=... rect=...`, `input: released ...`, periodic
+`input stats: ...`, and final `input summary: ...` (pinned in
+`docs/m4-architecture.md` §7.6). Accepted input is only processed after
+authentication, a compatible `stream_start.input` grant, and `ready`;
+malformed input never closes the video session. Real-device limits:
+landscape only, no two-finger gestures/barrel buttons, pen-priority palm
+rejection only (no size heuristics).
+
 ## Color verification chart and soak stimulus
 
 `scripts/stimulus.sh` displays deterministic content on an existing `vt-*`
@@ -346,6 +411,11 @@ agreement, output recreation only between sessions/same-mode reuse/failure
 recovery, stats JSONL schema/0600/no-token, status session metrics, legacy
 hello fallback, portrait/refresh_hz negotiation, ADB unplug/replug exact tunnel
 restore with protected `tcp:27100` untouched, and stale/signal cleanup.
+M4 tests cover protocol validation/negotiation, pure geometry/router/palm
+state machines, fake-sink JSONL schema and exact synthetic coordinates,
+capability matrix/old/new client compatibility, `--input off`,
+`--force-no-input` partial/all fallback with video continuing, and
+release/reconnect cleanup over loopback.
 
 ## Repository layout
 

@@ -6,6 +6,7 @@ use crate::input::backend::{
     InputBackend, PointerButton, PreparedBackend, ReleaseReason, TabletAction,
 };
 use crate::input::geometry::{InputGeometry, PenMapping};
+use crate::input::host::ForceNoInput;
 use crate::input::protocol::{InputAvailability, Modifier};
 use crate::input::uinput::{probe_uinput, UinputKeyboard, UinputMouse, UinputTablet};
 use anyhow::{bail, Context, Result};
@@ -220,12 +221,32 @@ pub struct RealBackend {
     pointer: Option<HyprlandPointerBackend>,
     tablet: Option<UinputTabletBackend>,
     tablet_key: Option<TabletKey>,
+    force: ForceNoInput,
 }
 
 impl RealBackend {
     /// Probe `/dev/uinput` and Hyprland IPC without creating devices or moving
     /// the cursor.
     pub fn probe() -> Self {
+        Self::probe_with_force(ForceNoInput::None)
+    }
+
+    /// Probe with deterministic test overrides. Forced-unavailable backends
+    /// are skipped/masked and never create devices.
+    pub fn probe_with_force(force: ForceNoInput) -> Self {
+        if force == ForceNoInput::All {
+            return Self {
+                ipc: None,
+                uinput_ok: false,
+                hypr_reason: None,
+                uinput_reason: None,
+                capabilities: InputAvailability::none(),
+                pointer: None,
+                tablet: None,
+                tablet_key: None,
+                force,
+            };
+        }
         let (uinput_ok, uinput_reason) = match probe_uinput() {
             Ok(()) => (true, None),
             Err(error) => (false, Some(format!("{error:#}"))),
@@ -234,11 +255,12 @@ impl RealBackend {
             Ok(ipc) => (Some(ipc), None),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
-        let touch = uinput_ok && ipc.is_some();
+        let touch = uinput_ok && ipc.is_some() && !force.blocks_touch();
+        let pen = uinput_ok && !force.blocks_pen();
         let capabilities = InputAvailability {
             touch,
-            pen: uinput_ok,
-            eraser: uinput_ok,
+            pen,
+            eraser: pen,
             max_contacts: crate::input::protocol::MAX_CONTACTS_LIMIT,
         };
         Self {
@@ -250,11 +272,18 @@ impl RealBackend {
             pointer: None,
             tablet: None,
             tablet_key: None,
+            force,
         }
     }
 
     pub fn reason(&self) -> String {
         let mut reasons = Vec::new();
+        if self.force != ForceNoInput::None {
+            reasons.push(format!(
+                "forced unavailable by --force-no-input {}",
+                self.force.as_str()
+            ));
+        }
         if let Some(reason) = &self.uinput_reason {
             reasons.push(reason.clone());
         }
@@ -319,7 +348,7 @@ impl InputBackend for RealBackend {
         geometry: &InputGeometry,
         output_name: Option<&str>,
     ) -> PreparedBackend {
-        if self.capabilities.touch && self.pointer.is_none() {
+        if !self.force.blocks_touch() && self.capabilities.touch && self.pointer.is_none() {
             if let Some(ipc) = self.ipc.clone() {
                 match HyprlandPointerBackend::create(ipc) {
                     Ok(pointer) => self.pointer = Some(pointer),
@@ -334,7 +363,7 @@ impl InputBackend for RealBackend {
         }
 
         let mut pen_mapping = None;
-        if self.uinput_ok {
+        if self.uinput_ok && !self.force.blocks_pen() {
             let output_assoc = output_name.and_then(|output| {
                 self.ipc
                     .as_ref()
@@ -357,6 +386,7 @@ impl InputBackend for RealBackend {
             }
             if !chose_output
                 && self.uinput_ok
+                && !self.force.blocks_pen()
                 && self.ensure_tablet(
                     PenMapping::Layout,
                     geometry.layout.span_x(),
