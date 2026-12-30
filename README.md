@@ -218,8 +218,10 @@ Useful options:
 # Show the on-tablet stats overlay (default hidden)
 ./target/release/vt-host start --show-stats
 
-# Different bitrate/encoder
+# Different bitrate/encoder (x264 is superfast; x264-ultrafast is an opt-in
+# lower-latency software path at roughly 2x the CPU of VAAPI)
 ./target/release/vt-host start --bitrate 12M --encoder x264
+./target/release/vt-host start --encoder x264-ultrafast
 
 # Pick a tablet when several are attached
 ./target/release/vt-host start --device XCD1101AC825403908

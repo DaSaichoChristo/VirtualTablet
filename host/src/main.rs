@@ -158,7 +158,7 @@ struct VideoArgs {
     /// Target bitrate in bits/s; accepts k/M suffixes (e.g. 12M, 8000k)
     #[arg(long, default_value = "12M", value_parser = parse_bitrate)]
     bitrate: u64,
-    /// H.264 encoder backend
+    /// H.264 encoder backend (vaapi, x264, or x264-ultrafast)
     #[arg(long, value_enum, default_value_t = EncoderKind::Vaapi)]
     encoder: EncoderKind,
     /// FFmpeg lavfi test-pattern source name (used with --source test-pattern and record)

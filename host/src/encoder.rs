@@ -14,6 +14,9 @@ use std::process::{Child, Command, Stdio};
 pub enum EncoderKind {
     Vaapi,
     X264,
+    /// Software libx264 with the `ultrafast` preset (lower latency, higher CPU).
+    #[value(name = "x264-ultrafast")]
+    X264Ultrafast,
 }
 
 impl EncoderKind {
@@ -21,6 +24,7 @@ impl EncoderKind {
         match self {
             EncoderKind::Vaapi => "vaapi",
             EncoderKind::X264 => "x264",
+            EncoderKind::X264Ultrafast => "x264-ultrafast",
         }
     }
 }
@@ -245,14 +249,26 @@ pub fn build_ffmpeg_args_tuned(
                 "1".into(),
             ]);
         }
-        EncoderKind::X264 => {
+        EncoderKind::X264 | EncoderKind::X264Ultrafast => {
+            let x264_preset = match config.encoder {
+                EncoderKind::X264Ultrafast => "ultrafast",
+                _ => tuning.x264_preset.as_str(),
+            };
             args.extend([
                 "-c:v".into(),
                 "libx264".into(),
                 "-preset".into(),
-                tuning.x264_preset.clone(),
+                x264_preset.to_string(),
                 "-tune".into(),
                 "zerolatency".into(),
+            ]);
+            if x264_preset == "ultrafast" {
+                // The ultrafast preset disables CABAC, which silently drops
+                // the stream to Constrained Baseline instead of the advertised
+                // Main profile. Keep CABAC on (measured ~0-1% slower, ~11% CPU).
+                args.extend(["-x264-params".into(), "cabac=1".into()]);
+            }
+            args.extend([
                 "-profile:v".into(),
                 "main".into(),
                 "-pix_fmt".into(),
@@ -505,6 +521,7 @@ mod tests {
         assert_eq!(arg_value(&args, "-tune"), Some("zerolatency"));
         assert_eq!(arg_value(&args, "-profile:v"), Some("main"));
         assert_eq!(arg_value(&args, "-preset"), Some("superfast"));
+        assert_eq!(arg_value(&args, "-x264-params"), None);
         let vf = arg_value(&args, "-vf").unwrap();
         assert!(vf
             .contains("setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"));
@@ -602,6 +619,58 @@ mod tests {
             .windows(2)
             .any(|w| w[0] == "-f" && w[1] == "mpegts"));
         assert_eq!(x264_args.last().map(String::as_str), Some("pipe:1"));
+    }
+
+    #[test]
+    fn x264_ultrafast_encoder_forces_ultrafast_preset_on_live_mpegts() {
+        let config = EncodeConfig {
+            encoder: EncoderKind::X264Ultrafast,
+            limit_seconds: Some(5),
+            ..EncodeConfig::default()
+        };
+        let args = build_ffmpeg_args_tuned(
+            &config,
+            OutputTarget::StdoutPipe,
+            StreamFraming::MpegTs,
+            &EncoderTuning::default(),
+        );
+        assert_eq!(arg_value(&args, "-c:v"), Some("libx264"));
+        assert_eq!(arg_value(&args, "-preset"), Some("ultrafast"));
+        assert_eq!(arg_value(&args, "-tune"), Some("zerolatency"));
+        assert_eq!(arg_value(&args, "-profile:v"), Some("main"));
+        assert_eq!(arg_value(&args, "-x264-params"), Some("cabac=1"));
+        assert_eq!(arg_value(&args, "-bf"), Some("0"));
+        assert_eq!(arg_value(&args, "-aud"), Some("1"));
+        assert_eq!(arg_value(&args, "-g"), Some("60"));
+        assert_eq!(
+            arg_value(&args, "-bufsize"),
+            Some(MPEGTS_PES_SAFE_BUF_BITS.to_string().as_str())
+        );
+        assert!(!args.iter().any(|arg| arg.contains("vaapi")));
+        assert!(args.windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"));
+        assert_eq!(arg_value(&args, "-omit_video_pes_length"), Some("0"));
+        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+        assert_eq!(EncoderKind::X264Ultrafast.as_str(), "x264-ultrafast");
+    }
+
+    #[test]
+    fn encoder_kind_cli_names_remain_stable() {
+        use clap::ValueEnum;
+        assert_eq!(
+            EncoderKind::Vaapi.to_possible_value().unwrap().get_name(),
+            "vaapi"
+        );
+        assert_eq!(
+            EncoderKind::X264.to_possible_value().unwrap().get_name(),
+            "x264"
+        );
+        assert_eq!(
+            EncoderKind::X264Ultrafast
+                .to_possible_value()
+                .unwrap()
+                .get_name(),
+            "x264-ultrafast"
+        );
     }
 
     #[test]
