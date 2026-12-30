@@ -301,9 +301,10 @@ Input markers on stderr: `input: backend ...`, `input: session ...`,
 `input stats: ...`, and final `input summary: ...` (pinned in
 `docs/m4-architecture.md` §7.6). Accepted input is only processed after
 authentication, a compatible `stream_start.input` grant, and `ready`;
-malformed input never closes the video session. Real-device limits:
-landscape only, no two-finger gestures/barrel buttons, pen-priority palm
-rejection only (no size heuristics).
+malformed input never closes the video session. M5 adds hardware-keyboard
+(`key`) and two-finger scroll gestures. Real-device limits: landscape only,
+no barrel buttons, no pinch/zoom or soft keyboard/IME (deferred), pen-priority
+palm rejection only (no size heuristics).
 
 ## Color verification chart and soak stimulus
 

@@ -221,9 +221,9 @@ Rules:
   version means the host treats input as unsupported for that session.
   `touch`/`pen` are booleans; `max_contacts` is clamped to `1..=10`.
 - The host grants the intersection of the client request and its available
-  backends, and omits `stream_start.input` entirely when nothing can be granted
-  (or with `--input off`). `coordinate_space` is always `"video_content"` in
-  input version 1.
+  backends, and omits `stream_start.input` entirely only when no capability
+  (touch, pen, eraser, or keyboard) is granted (or with `--input off`).
+  `coordinate_space` is always `"video_content"` in input version 1.
 - The client MUST NOT send any `input` message unless a compatible
   `stream_start.input` was received with that specific tool enabled.
 - Old host + new client: the extra `hello.input` is ignored (serde ignores
@@ -266,11 +266,45 @@ client-line limit.
   unknown `tool`/`phase`, `contact >= max_contacts`) are dropped and counted,
   never fatal; input never closes the video session.
 
+## Keyboard (M5, additive)
+
+M5 adds a `key` client → host JSON message for keyboard input. Same rules as
+`input`: only after token auth + grant + `ready`, UTF-8 JSON per line, ≤16 KiB.
+
+Capability: `hello.input` adds optional `"keyboard":true`; `stream_start.input`
+adds `"keyboard":true` whenever keyboard is granted. The host MUST emit the
+`stream_start.input` object with `"keyboard":true` even when touch and pen are
+both unavailable (keyboard-only grant: `touch`/`pen`/`eraser` are `false`).
+The whole `input` object is omitted only when no capability (touch, pen, eraser,
+or keyboard) is granted, e.g. `--input off` or all backends
+unavailable/forced-off. A client MUST NOT send `key` unless
+`stream_start.input.keyboard` is true.
+
+```json
+{"type":"key","keycode":30,"phase":"down","modifiers":["shift"],"timestamp_us":123456}
+{"type":"key","keycode":30,"phase":"up","modifiers":[],"timestamp_us":123556}
+```
+
+| Field | Type | Required/default | Semantics |
+|---|---|---|---|
+| `type` | string | required | `"key"` |
+| `keycode` | integer | required | Linux evdev keycode (`KEY_A`=30, `KEY_ENTER`=28, `KEY_LEFTSHIFT`=42, …); Android translates its `KeyEvent` keycode |
+| `phase` | string | required | `"down"`, `"up"`, or `"repeat"` |
+| `modifiers` | string[] | default `[]` | subset of `shift`/`ctrl`/`alt`/`meta` |
+| `timestamp_us` | integer | default `0` | client monotonic microseconds (diagnostics) |
+
+- `keycode` must be a valid evdev keycode (`0..=0x2ff`, excluding reserved);
+  invalid → dropped + counted, never fatal.
+- Two-finger gestures (scroll/pinch) use the existing multi-touch `input`
+  messages (`contact` 0 and 1); no new message type for gestures.
+
 ## Explicit non-goals for v1 framing
 
 - No audio, clipboard, mirror mode, HDR, or DRM handling.
 - No UDP/FEC or retransmission; TCP over USB is reliable and ordered.
 - No acknowledgement of individual frames; keyframe requests are advisory.
-- M4 input is view-only control of the desktop pointer/tablet; it does not add
-  keyboard capture, generic gestures/shortcuts, or two-finger scroll/pinch/zoom,
-  and it does not alter host → tablet video framing or decoder queues.
+- M4 added pointer/tablet input; M5 adds hardware-keyboard (`key`) and
+  two-finger scroll gestures (host-interpreted from multi-touch `input`). Still
+  out of scope: soft keyboard/IME, pinch/zoom, generic gestures/shortcuts, and
+  audio/clipboard/mirror/HDR/DRM. None of this alters host → tablet video
+  framing or decoder queues.
