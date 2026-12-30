@@ -187,6 +187,10 @@ fn stale_recovery_removes_only_the_flagged_exact_output_and_tunnel() {
         "expected exact tunnel removal, got:\n{adb_log}"
     );
     assert!(
+        adb_log.contains("-s SERIAL shell am force-stop dev.virtualtablet"),
+        "expected app force-stop during stale cleanup, got:\n{adb_log}"
+    );
+    assert!(
         !adb_log.contains("--remove-all"),
         "must never use --remove-all:\n{adb_log}"
     );
@@ -490,6 +494,10 @@ fn start_no_adb_live_transactional_lifecycle_and_second_start_refusal() {
     ]);
     assert_ne!(second.status.code(), Some(0));
     let second_err = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        second_err.contains("already running"),
+        "second start must fail with already running: {second_err}"
+    );
     assert!(
         second_err.contains("status") && second_err.contains("stop"),
         "second start error should point at status/stop: {second_err}"
@@ -902,6 +910,11 @@ fn sigkill_leaves_stale_status_and_next_start_recovers_exactly_old_output() {
         .find(&format!("output create headless {new_output}"))
         .expect("new output creation logged");
     assert!(remove_pos < create_new_pos, "hypr log:\n{hypr_log}");
+    assert_eq!(
+        hypr_log.matches("output remove").count(),
+        1,
+        "stale recovery must remove exactly one old output:\n{hypr_log}"
+    );
     assert!(!hypr_log.contains("DP-2"));
     assert!(read_optional(&tmp.path.join("adb.log")).is_empty());
 

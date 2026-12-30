@@ -220,8 +220,9 @@ pub fn remove_reverse(adb_bin: &str, serial: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-pub fn launch_app(adb_bin: &str, serial: &str, port: u16, token: &str) -> Result<()> {
-    // Always start from a clean app process so a new port/token is picked up.
+/// Force-stop the tablet app so it exits even if it does not close itself.
+/// This only targets the app package and never touches reverse mappings.
+pub fn force_stop(adb_bin: &str, serial: &str) -> Result<()> {
     let stop = run_adb(adb_bin, serial, &["shell", "am", "force-stop", APP_PACKAGE])?;
     if !stop.status.success() {
         bail!(
@@ -229,28 +230,50 @@ pub fn launch_app(adb_bin: &str, serial: &str, port: u16, token: &str) -> Result
             String::from_utf8_lossy(&stop.stderr).trim()
         );
     }
+    Ok(())
+}
 
-    let port_text = port.to_string();
-    let output = run_adb(
-        adb_bin,
-        serial,
-        &[
-            "shell",
-            "am",
-            "start",
-            "-n",
-            APP_COMPONENT,
-            "--ei",
-            "port",
-            &port_text,
-            "--es",
-            "token",
-            token,
-            "--ez",
-            "show_stats",
-            "true",
-        ],
-    )?;
+fn show_stats_text(show_stats: bool) -> &'static str {
+    if show_stats {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Arguments passed to `adb -s <serial> ...` for launching the tablet app.
+pub fn launch_args(port: u16, token: &str, show_stats: bool) -> Vec<String> {
+    vec![
+        "shell".to_string(),
+        "am".to_string(),
+        "start".to_string(),
+        "-n".to_string(),
+        APP_COMPONENT.to_string(),
+        "--ei".to_string(),
+        "port".to_string(),
+        port.to_string(),
+        "--es".to_string(),
+        "token".to_string(),
+        token.to_string(),
+        "--ez".to_string(),
+        "show_stats".to_string(),
+        show_stats_text(show_stats).to_string(),
+    ]
+}
+
+pub fn launch_app(
+    adb_bin: &str,
+    serial: &str,
+    port: u16,
+    token: &str,
+    show_stats: bool,
+) -> Result<()> {
+    // Always start from a clean app process so a new port/token is picked up.
+    force_stop(adb_bin, serial)?;
+
+    let args = launch_args(port, token, show_stats);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_adb(adb_bin, serial, &arg_refs)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() || stdout.contains("Error") || stderr.contains("Error") {
@@ -263,9 +286,10 @@ pub fn launch_app(adb_bin: &str, serial: &str, port: u16, token: &str) -> Result
     Ok(())
 }
 
-pub fn manual_launch_command(serial: &str, port: u16, token: &str) -> String {
+pub fn manual_launch_command(serial: &str, port: u16, token: &str, show_stats: bool) -> String {
     format!(
-        "adb -s {serial} shell am force-stop {APP_PACKAGE} && adb -s {serial} shell am start -n {APP_COMPONENT} --ei port {port} --es token {token} --ez show_stats true"
+        "adb -s {serial} shell am force-stop {APP_PACKAGE} && adb -s {serial} shell am start -n {APP_COMPONENT} --ei port {port} --es token {token} --ez show_stats {}",
+        show_stats_text(show_stats)
     )
 }
 
@@ -352,12 +376,35 @@ XCD1101AC825403908 tcp:41234 tcp:41234
 
     #[test]
     fn manual_launch_command_is_a_complete_no_launch_recovery_command() {
-        let command = manual_launch_command("SERIAL", 41234, "abc123");
+        let command = manual_launch_command("SERIAL", 41234, "abc123", true);
         assert!(command.contains("adb -s SERIAL shell am force-stop dev.virtualtablet"));
         assert!(command.contains("adb -s SERIAL shell am start -n dev.virtualtablet/.MainActivity"));
         assert!(command.contains("--ei port 41234"));
         assert!(command.contains("--es token abc123"));
         assert!(command.contains("--ez show_stats true"));
+
+        let command = manual_launch_command("SERIAL", 41234, "abc123", false);
+        assert!(command.contains("--ez show_stats false"));
+        assert!(!command.contains("--ez show_stats true"));
+    }
+
+    #[test]
+    fn launch_args_encode_show_stats_boolean() {
+        for show_stats in [false, true] {
+            let args = launch_args(41234, "abc123", show_stats);
+            let expected = if show_stats { "true" } else { "false" };
+            let flag = args
+                .iter()
+                .position(|arg| arg == "--ez")
+                .expect("--ez present");
+            assert_eq!(args.get(flag + 1).map(String::as_str), Some("show_stats"));
+            assert_eq!(args.get(flag + 2).map(String::as_str), Some(expected));
+            assert!(
+                args.windows(3)
+                    .any(|window| window == ["--ez", "show_stats", expected]),
+                "args: {args:?}"
+            );
+        }
     }
 
     #[test]

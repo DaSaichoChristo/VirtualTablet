@@ -362,6 +362,10 @@ struct StartArgs {
     #[arg(long, default_value_t = 1.0, value_name = "SCALE")]
     scale: f64,
 
+    /// Show the stats overlay in the tablet app (hidden by default)
+    #[arg(long)]
+    show_stats: bool,
+
     /// Enable extra per-frame/per-NAL tracing on stderr (logs stay concise by default)
     #[arg(long)]
     verbose: bool,
@@ -846,6 +850,7 @@ struct AdbLink {
     serial: String,
     port: u16,
     token: String,
+    show_stats: bool,
     launch: bool,
     present: bool,
     needs_restore: bool,
@@ -855,12 +860,20 @@ struct AdbLink {
 }
 
 impl AdbLink {
-    fn new(adb_bin: &str, serial: String, port: u16, token: String, launch: bool) -> Self {
+    fn new(
+        adb_bin: &str,
+        serial: String,
+        port: u16,
+        token: String,
+        show_stats: bool,
+        launch: bool,
+    ) -> Self {
         Self {
             adb_bin: adb_bin.to_string(),
             serial,
             port,
             token,
+            show_stats,
             launch,
             present: true,
             needs_restore: false,
@@ -948,7 +961,13 @@ impl AdbLink {
         }
 
         if self.launch {
-            match adb::launch_app(&self.adb_bin, &self.serial, self.port, &self.token) {
+            match adb::launch_app(
+                &self.adb_bin,
+                &self.serial,
+                self.port,
+                &self.token,
+                self.show_stats,
+            ) {
                 Ok(()) => eprintln!(
                     "app relaunched: {} serial={} tcp:{}",
                     adb::APP_COMPONENT,
@@ -1392,9 +1411,12 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
 
         if args.no_launch {
             println!("launch the tablet app with:");
-            println!("  {}", adb::manual_launch_command(&serial, port, &token));
+            println!(
+                "  {}",
+                adb::manual_launch_command(&serial, port, &token, args.show_stats)
+            );
         } else {
-            adb::launch_app(adb_bin, &serial, port, &token).with_context(|| {
+            adb::launch_app(adb_bin, &serial, port, &token, args.show_stats).with_context(|| {
                 "failed to launch the tablet app. Install android/app/build/outputs/apk/debug/app-debug.apk first"
             })?;
             println!("launched: {}", adb::APP_COMPONENT);
@@ -1404,6 +1426,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
             serial,
             port,
             token.clone(),
+            args.show_stats,
             !args.no_launch,
         ));
         println!("listening: 127.0.0.1:{port} (waiting for tablet; Ctrl-C to stop)");
@@ -1835,6 +1858,29 @@ mod tests {
         .unwrap();
         match record.command {
             Command::Record(args) => assert_eq!(args.scale, 1.25),
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_show_stats_flag_and_defaults_to_false() {
+        let default_start =
+            Cli::try_parse_from(["vt-host", "start", "--source", "test-pattern"]).unwrap();
+        match default_start.command {
+            Command::Start(args) => assert!(!args.show_stats),
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let shown = Cli::try_parse_from([
+            "vt-host",
+            "start",
+            "--source",
+            "test-pattern",
+            "--show-stats",
+        ])
+        .unwrap();
+        match shown.command {
+            Command::Start(args) => assert!(args.show_stats),
             other => panic!("unexpected command {other:?}"),
         }
     }

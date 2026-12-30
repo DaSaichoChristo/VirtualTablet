@@ -1279,6 +1279,133 @@ fn adb_unplug_replug_restores_exact_tunnel_and_relaunches_app() {
 }
 
 #[test]
+fn start_launch_passes_show_stats_flag_default_false_and_true() {
+    for (flag, expected) in [(None, "false"), (Some("--show-stats"), "true")] {
+        let tmp = TempDir::new("show-stats");
+        let hyprctl = mode_tracking_fake_hyprctl(&tmp.path);
+        let adb = fake_adb_stateful(&tmp.path);
+        let runtime = tmp.path.join("runtime");
+        let log_path = tmp.path.join("host.log");
+        fs::write(tmp.path.join("device_present"), "").unwrap();
+        let mut args = vec![
+            "--runtime-dir".to_string(),
+            runtime.to_string_lossy().to_string(),
+            "--hyprctl".to_string(),
+            hyprctl.to_string_lossy().to_string(),
+            "--adb".to_string(),
+            adb.to_string_lossy().to_string(),
+            "start".to_string(),
+            "--source".to_string(),
+            "test-pattern".to_string(),
+            "--device".to_string(),
+            "SERIAL".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+        ];
+        if let Some(flag) = flag {
+            args.push(flag.to_string());
+        }
+        let mut child = spawn_host(&args, &log_path);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                read_optional(&log_path).contains("launched:")
+            }),
+            "host did not launch; log:\n{}",
+            read_optional(&log_path)
+        );
+        let adb_log = read_optional(&tmp.path.join("adb.log"));
+        assert!(
+            adb_log.contains(&format!("--ez show_stats {expected}")),
+            "expected show_stats {expected} in adb log:\n{adb_log}"
+        );
+        let other = if expected == "true" { "false" } else { "true" };
+        assert!(
+            !adb_log.contains(&format!("--ez show_stats {other}")),
+            "unexpected show_stats {other} in adb log:\n{adb_log}"
+        );
+        stop_with_sigint(&mut child, &log_path);
+    }
+}
+
+#[test]
+fn stop_cli_force_stops_app_and_preserves_unrelated_reverse_mapping() {
+    let tmp = TempDir::new("stop-force-stop");
+    let hyprctl = mode_tracking_fake_hyprctl(&tmp.path);
+    let adb = fake_adb_stateful(&tmp.path);
+    let runtime = tmp.path.join("runtime");
+    let log_path = tmp.path.join("host.log");
+    fs::write(tmp.path.join("device_present"), "").unwrap();
+    fs::write(tmp.path.join("reverse"), "tcp:27100 tcp:27100\n").unwrap();
+    let args = vec![
+        "--runtime-dir".to_string(),
+        runtime.to_string_lossy().to_string(),
+        "--hyprctl".to_string(),
+        hyprctl.to_string_lossy().to_string(),
+        "--adb".to_string(),
+        adb.to_string_lossy().to_string(),
+        "start".to_string(),
+        "--source".to_string(),
+        "test-pattern".to_string(),
+        "--device".to_string(),
+        "SERIAL".to_string(),
+        "--no-launch".to_string(),
+        "--port".to_string(),
+        "0".to_string(),
+    ];
+    let mut child = spawn_host(&args, &log_path);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let log = read_optional(&log_path);
+            parse_port(&log).is_some() && log.contains("launch the tablet app with:")
+        }),
+        "host did not become ready; log:\n{}",
+        read_optional(&log_path)
+    );
+    let log = read_optional(&log_path);
+    let port = parse_port(&log).unwrap();
+    let stop = Command::new(BIN)
+        .args([
+            "--runtime-dir",
+            runtime.to_string_lossy().as_ref(),
+            "--hyprctl",
+            hyprctl.to_string_lossy().as_ref(),
+            "--adb",
+            adb.to_string_lossy().as_ref(),
+            "stop",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stop.status.code(),
+        Some(0),
+        "stop stderr: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let exit = wait_child(&mut child, Duration::from_secs(5));
+    assert_eq!(exit.code(), Some(0));
+
+    let adb_log = read_optional(&tmp.path.join("adb.log"));
+    assert!(
+        adb_log.contains("-s SERIAL shell am force-stop dev.virtualtablet"),
+        "stop must force-stop the app:\n{adb_log}"
+    );
+    assert!(
+        !adb_log.contains("--remove-all"),
+        "stop must never use --remove-all:\n{adb_log}"
+    );
+    let reverse = read_optional(&tmp.path.join("reverse"));
+    assert!(
+        reverse.contains("tcp:27100 tcp:27100"),
+        "unrelated mapping removed:\n{reverse}"
+    );
+    assert!(
+        !reverse.contains(&format!("tcp:{port} tcp:{port}")),
+        "own mapping left behind:\n{reverse}"
+    );
+    assert!(!state::state_path(&runtime).exists());
+}
+
+#[test]
 fn unwritable_stats_file_fails_before_output_creation() {
     let tmp = TempDir::new("stats-unwritable");
     let hyprctl = mode_tracking_fake_hyprctl(&tmp.path);

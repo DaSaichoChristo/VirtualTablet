@@ -563,6 +563,13 @@ pub fn recover_stale(dir: &Path, hypr: &Hyprland, adb_bin: &str) -> Result<Optio
         );
     }
 
+    if let Some(serial) = &state.serial {
+        eprintln!("stale cleanup: force-stopping app on {serial}");
+        if let Err(error) = adb::force_stop(adb_bin, serial) {
+            eprintln!("warning: failed to force-stop app on {serial}: {error:#}");
+        }
+    }
+
     remove_state_file(dir)?;
     eprintln!("stale state cleared");
     Ok(Some(state))
@@ -640,7 +647,15 @@ impl HostLifecycle {
         self.hypr.create_output(name)?;
         eprintln!("output created: {name}");
         self.state.output_created = true;
-        self.write_state()?;
+        if let Err(error) = self.write_state() {
+            // The output exists but state could not confirm ownership; remove
+            // it so stale recovery can never orphan an unflagged output.
+            eprintln!("cleanup: removing output {name} (state write failed)");
+            let _ = self.hypr.remove_output(name);
+            self.state.output_created = false;
+            let _ = self.write_state_quiet();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -808,6 +823,12 @@ impl Drop for HostLifecycle {
                 } else {
                     eprintln!("cleanup: refusing to remove invalid output name {output}");
                 }
+            }
+        }
+        if let Some(serial) = self.state.serial.clone() {
+            eprintln!("cleanup: force-stopping app on {serial}");
+            if let Err(error) = adb::force_stop(&self.adb_bin, &serial) {
+                eprintln!("warning: failed to force-stop app on {serial}: {error:#}");
             }
         }
         if self.state_written {
@@ -1053,7 +1074,14 @@ mod tests {
         let lock = HostLock::acquire(&dir).unwrap();
         assert!(lock_is_held(&dir));
         assert_eq!(lock_owner_pid(&dir), Some(std::process::id()));
-        assert!(HostLock::acquire(&dir).is_err());
+        let error = match HostLock::acquire(&dir) {
+            Ok(_) => panic!("second lock acquisition should fail"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("already running"),
+            "unexpected lock error: {error:#}"
+        );
         drop(lock);
         assert!(!lock_is_held(&dir));
         let _ = fs::remove_dir_all(&dir);
