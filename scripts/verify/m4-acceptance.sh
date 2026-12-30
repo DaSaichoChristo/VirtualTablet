@@ -76,10 +76,12 @@
 set -euo pipefail
 
 export LC_ALL=C
+export PYTHONDONTWRITEBYTECODE=1
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HOST_BIN="${VT_HOST_BIN:-$ROOT_DIR/target/release/vt-host}"
 APK_PATH="${VT_APK_PATH:-$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk}"
+LOOPBACK_HELPER="$ROOT_DIR/scripts/verify/m4_loopback.py"
 DEFAULT_SERIAL="XCD1101AC825403908"
 SERIAL="${VT_SERIAL:-$DEFAULT_SERIAL}"
 LOG_ROOT="${VT_LOG_ROOT:-/tmp/vt-verify-m4}"
@@ -236,13 +238,13 @@ checks_have_pending() {
 # ---------------------------------------------------------------------------
 # Pinned schema / marker validators (docs/m4-architecture.md 7.5 and 7.6)
 # ---------------------------------------------------------------------------
-validate_actions_jsonl() { # path
-  local path="$1"
+validate_actions_jsonl() { # path [prefix]
+  local path="$1" prefix="${2:-fake_action}"
   if [[ ! -f "$path" ]]; then
     pending fake_action_log "action log not present: $path"
     return 0
   fi
-  python3 - "$path" <<'PY' | record_tsv
+  python3 - "$path" "$prefix" <<'PY' | record_tsv
 import json
 import re
 import stat
@@ -250,6 +252,7 @@ import sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
+prefix = sys.argv[2]
 
 def emit(level, name, detail):
     detail = str(detail).replace("\t", " ").replace("\r", " ").replace("\n", " ")
@@ -264,7 +267,7 @@ except OSError as exc:
 
 emit(
     "PASS" if mode == 0o600 else "FAIL",
-    "fake_action_permissions",
+    f"{prefix}_permissions",
     f"mode={oct(mode)} expected=0o600 path={path}",
 )
 
@@ -284,7 +287,7 @@ for idx, line in enumerate(lines, 1):
 
 emit(
     "PASS" if parsed and not bad else "FAIL",
-    "fake_action_jsonl_parse",
+    f"{prefix}_jsonl_parse",
     f"actions={len(parsed)} bad={len(bad)} sample={bad[:3]}",
 )
 
@@ -370,7 +373,7 @@ for idx, obj in parsed:
 
 emit(
     "PASS" if parsed and not errs else "FAIL",
-    "fake_action_schema",
+    f"{prefix}_schema",
     f"sessions={sorted(sessions)} counts={counts} errors={len(errs)} sample={errs[:4]}",
 )
 
@@ -378,25 +381,26 @@ secret_re = re.compile(r"(?i)(token|secret|password)|(?<![0-9a-f])[0-9a-f]{32}(?
 leak = bool(secret_re.search(text))
 emit(
     "PASS" if not leak else "FAIL",
-    "fake_action_no_secrets",
+    f"{prefix}_no_secrets",
     f"token_or_32hex_present={leak} bytes={len(text)}",
 )
 PY
 }
 
-validate_input_markers() { # host_log
-  local log="$1"
+validate_input_markers() { # host_log [prefix]
+  local log="$1" prefix="${2:-input_markers}"
   if [[ ! -f "$log" ]]; then
     pending input_markers "host log not present: $log"
     return 0
   fi
-  python3 - "$log" <<'PY' | record_tsv
+  python3 - "$log" "$prefix" <<'PY' | record_tsv
 import math
 import re
 import sys
 from pathlib import Path
 
 text = Path(sys.argv[1]).read_text(errors="replace")
+prefix = sys.argv[2]
 
 def emit(level, name, detail):
     detail = str(detail).replace("\t", " ").replace("\r", " ").replace("\n", " ")
@@ -484,30 +488,50 @@ for lineno, line in enumerate(text.splitlines(), 1):
 present = sum(counts[k] for k in ("backend", "session", "pen_mapping", "released", "stats", "summary"))
 emit(
     "PASS" if present > 0 else "FAIL",
-    "input_markers_present",
+    f"{prefix}_present",
     f"counts={counts}",
 )
 emit(
     "PASS" if not errors else "FAIL",
-    "input_marker_schema",
+    f"{prefix}_schema",
     f"errors={len(errors)} sample={errors[:5]} diagnostics={counts['diagnostic']}",
 )
 emit(
     "PASS" if not latency_errors else "FAIL",
-    "input_marker_latency_schema",
+    f"{prefix}_latency_schema",
     f"stats_summary_samples={len(lat_samples)} errors={len(latency_errors)} sample={latency_errors[:3]}",
 )
 emit(
     "PASS" if not counter_errors else "FAIL",
-    "input_marker_counter_schema",
+    f"{prefix}_counter_schema",
     f"errors={len(counter_errors)} sample={counter_errors[:3]}",
 )
+# No-secret rule (contract §7.4 / plan §2.9): the randomly generated 32-hex
+# auth token appears ONLY on the transient startup stdout line
+# `auth token: <hex>`; it must not appear anywhere else in the host log, and
+# the stable input marker lines must contain no token/secret/password/32-hex.
+# (The startup auth line itself is excluded by contract; a benign
+# "token bucket" phrase in an optional rate-limit diagnostic is allowed as
+# long as the actual token never leaks.)
+token_match = re.search(r"^auth token: ([0-9a-f]{32})$", text, re.M)
+token = token_match.group(1) if token_match else ""
+token_lines = [ln for ln in text.splitlines() if token and token in ln]
+token_outside_setup = any(ln != f"auth token: {token}" for ln in token_lines)
+stable_marker_lines = [
+    ln
+    for ln in text.splitlines()
+    if ln.startswith(("input: backend ", "input: session ", "input: pen mapping=",
+                      "input: released ", "input stats:", "input summary:"))
+]
+marker_text = "\n".join(stable_marker_lines)
 secret_re = re.compile(r"(?i)(token|secret|password)|(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
-leak = bool(secret_re.search(text))
+leak = token_outside_setup or bool(secret_re.search(marker_text))
 emit(
     "PASS" if not leak else "FAIL",
-    "input_markers_no_secrets",
-    f"token_or_32hex_present={leak}",
+    f"{prefix}_no_secrets",
+    f"token_outside_startup_line={token_outside_setup} "
+    f"marker_secret_present={bool(secret_re.search(marker_text))} "
+    f"stable_marker_lines={len(stable_marker_lines)}",
 )
 PY
 }
@@ -869,7 +893,7 @@ else:
     emit("WARN", "safety_protected_mapping_27100", f"tcp:27100 absent at baseline; after={pa}")
 PY
     else
-      pending safety_reverse_protected "no reverse mapping snapshots in host-only run"
+      warn safety_reverse_protected "no reverse mapping snapshots in host-only --no-adb run; adb was never invoked by the fake-sink host (operator/device run snapshots tcp:27100)"
     fi
   fi
 }
@@ -976,6 +1000,30 @@ post_common_snapshots() {
 }
 
 # ---------------------------------------------------------------------------
+# Device-free loopback helper invocation
+# ---------------------------------------------------------------------------
+run_m4_helper() { # mode [seconds]
+  local mode="$1"
+  local seconds="${2:-$CONCURRENCY_SECONDS}"
+  local -a cmd=(
+    python3 "$LOOPBACK_HELPER" "$mode"
+    --host-bin "$HOST_BIN"
+    --run-dir "$RUN_DIR"
+    --runtime-dir "$RUNTIME_DIR"
+    --seconds "$seconds"
+  )
+  report_command "${cmd[@]}"
+  local rc=0
+  "${cmd[@]}" | record_tsv || rc=$?
+  if (( rc != 0 )); then
+    fail "${mode}_helper" "m4_loopback.py exited rc=$rc"
+  fi
+  # Helper launched at least one fake-sink host run; enable host-effect
+  # before/after safety checks.
+  HOST_RUN=1
+}
+
+# ---------------------------------------------------------------------------
 # Mode: fake-sink (core automated safety path)
 # ---------------------------------------------------------------------------
 run_fake_sink_mode() {
@@ -988,25 +1036,33 @@ run_fake_sink_mode() {
   preflight_abort_if_failed "fake-sink" || aborted=1
   if (( aborted == 1 )); then return 1; fi
 
-  local reason
-  reason="$(pending_reason)"
-  # If an external dry-run artifact is supplied, validate its pinned schema;
-  # otherwise record placeholders. This path never launches a real host/sink.
-  if [[ -n "${VT_M4_ACTIONS:-}" ]]; then
-    validate_actions_jsonl "$VT_M4_ACTIONS"
+  if (( HOST_M4_READY == 1 )); then
+    run_m4_helper fake-sink "$CONCURRENCY_SECONDS"
+    validate_actions_jsonl "$RUN_DIR/fake-main.actions.jsonl" "fake_main_action"
+    validate_actions_jsonl "$RUN_DIR/fake-palm.actions.jsonl" "fake_palm_action"
+    validate_actions_jsonl "$RUN_DIR/fake-palm-off.actions.jsonl" "fake_palm_off_action"
+    validate_input_markers "$RUN_DIR/fake-main.host.log" "fake_main_markers"
+    validate_input_markers "$RUN_DIR/fake-palm.host.log" "fake_palm_markers"
+    validate_input_markers "$RUN_DIR/fake-palm-off.host.log" "fake_palm_off_markers"
   else
-    pending fake_sink_touch_actions "deterministic pointer_move/pointer_button JSONL assertions for down/move/up/cancel/drag ($reason)"
-    pending fake_sink_multitouch_duplicate_orphan "primary-only multi-touch, duplicate down release, unknown move/up rejected ($reason)"
-    pending fake_sink_pen_pressure_tilt "tablet action assertions: hover/down/move/up/cancel, 0/2048/4096/8192 pressure, tilt ±9000, eraser, mapping ($reason)"
-    pending fake_sink_palm_modifiers "pen-priority palm suppression+guard, modifiers press before button down/release ($reason)"
-    pending fake_sink_actions_schema "pinned JSONL action schema monotonic seq/session, 0600, no secrets ($reason)"
-    pending fake_sink_no_real_cursor "cursor + /dev/input + /sys/class/input unchanged under --input-sink fake ($reason)"
-  fi
-  if [[ -n "${VT_M4_HOST_LOG:-}" ]]; then
-    validate_input_markers "$VT_M4_HOST_LOG"
-  else
-    pending fake_sink_markers_latency "input: backend/session/pen mapping/released/input stats/input summary markers + latency avg/max ($reason)"
-    pending fake_sink_latency_honest "host receive→inject latency parsed and reported avg≤10ms/max≤50ms targets with actuals ($reason)"
+    local reason
+    reason="$(pending_reason)"
+    if [[ -n "${VT_M4_ACTIONS:-}" ]]; then
+      validate_actions_jsonl "$VT_M4_ACTIONS"
+    else
+      pending fake_sink_touch_actions "deterministic pointer_move/pointer_button JSONL assertions for down/move/up/cancel/drag ($reason)"
+      pending fake_sink_multitouch_duplicate_orphan "primary-only multi-touch, duplicate down release, unknown move/up rejected ($reason)"
+      pending fake_sink_pen_pressure_tilt "tablet action assertions: hover/down/move/up/cancel, 0/2048/4096/8192 pressure, tilt ±9000, eraser, mapping ($reason)"
+      pending fake_sink_palm_modifiers "pen-priority palm suppression+guard, modifiers press before button down/release ($reason)"
+      pending fake_sink_actions_schema "pinned JSONL action schema monotonic seq/session, 0600, no secrets ($reason)"
+      pending fake_sink_no_real_cursor "cursor + /dev/input + /sys/class/input unchanged under --input-sink fake ($reason)"
+    fi
+    if [[ -n "${VT_M4_HOST_LOG:-}" ]]; then
+      validate_input_markers "$VT_M4_HOST_LOG"
+    else
+      pending fake_sink_markers_latency "input: backend/session/pen mapping/released/input stats/input summary markers + latency avg/max ($reason)"
+      pending fake_sink_latency_honest "host receive→inject latency parsed and reported avg≤10ms/max≤50ms targets with actuals ($reason)"
+    fi
   fi
 
   post_common_snapshots
@@ -1030,17 +1086,29 @@ run_capability_mode() {
   if (( aborted == 1 )); then return 1; fi
   check_contract_docs
 
-  local reason
-  reason="$(pending_reason)"
-  pending capability_new_host_new_client "hello.input ↔ stream_start.input intersection grant, coordinate_space=video_content, input: session marker ($reason)"
-  pending capability_old_host_new_client "M3 host ignores hello.input, omits stream_start.input; client sends zero input lines ($reason)"
-  pending capability_new_host_old_client "no hello.input → no stream_start.input, M3-identical streaming ($reason)"
-  pending capability_input_off_hard_disable "--input off: backend status=disabled, no grant, no device open/cursor move, input lines rejected/counted ($reason)"
-  pending capability_unavailable_backend "Hyprland-pointer/uinput-tablet unavailable: partial intersection/no grant, reason logged, video unaffected ($reason)"
-  pending capability_partial_grants "touch-only / pen-only request and wrong/missing version/max_contacts clamp behavior ($reason)"
-  pending capability_malformed_nondegrading "malformed/nonfinite/out-of-range/contact>=max/unknown lines rejected+counted rate-limited, video continues ($reason)"
-  pending capability_pre_ready_ungranted "input before ready/without grant ignored/rejected; pre-hello keeps fatal protocol error ($reason)"
-  pending capability_video_framing_unchanged "protocol v1 binary framing/SPS/PPS/frame order/stream_start required fields unchanged vs M3 ($reason)"
+  if (( HOST_M4_READY == 1 )); then
+    run_m4_helper capability "$CONCURRENCY_SECONDS"
+    validate_actions_jsonl "$RUN_DIR/cap-matrix.actions.jsonl" "cap_matrix_action"
+    validate_actions_jsonl "$RUN_DIR/cap-force-touch.actions.jsonl" "cap_force_touch_action"
+    validate_actions_jsonl "$RUN_DIR/cap-force-pen.actions.jsonl" "cap_force_pen_action"
+    validate_input_markers "$RUN_DIR/cap-matrix.host.log" "cap_matrix_markers"
+    validate_input_markers "$RUN_DIR/cap-input-off.host.log" "cap_input_off_markers"
+    validate_input_markers "$RUN_DIR/cap-force-touch.host.log" "cap_force_touch_markers"
+    validate_input_markers "$RUN_DIR/cap-force-pen.host.log" "cap_force_pen_markers"
+    validate_input_markers "$RUN_DIR/cap-force-all.host.log" "cap_force_all_markers"
+  else
+    local reason
+    reason="$(pending_reason)"
+    pending capability_new_host_new_client "hello.input ↔ stream_start.input intersection grant, coordinate_space=video_content, input: session marker ($reason)"
+    pending capability_old_host_new_client "M3 host ignores hello.input, omits stream_start.input; client sends zero input lines ($reason)"
+    pending capability_new_host_old_client "no hello.input → no stream_start.input, M3-identical streaming ($reason)"
+    pending capability_input_off_hard_disable "--input off: backend status=disabled, no grant, no device open/cursor move, input lines rejected/counted ($reason)"
+    pending capability_unavailable_backend "Hyprland-pointer/uinput-tablet unavailable: partial intersection/no grant, reason logged, video unaffected ($reason)"
+    pending capability_partial_grants "touch-only / pen-only request and wrong/missing version/max_contacts clamp behavior ($reason)"
+    pending capability_malformed_nondegrading "malformed/nonfinite/out-of-range/contact>=max/unknown lines rejected+counted rate-limited, video continues ($reason)"
+    pending capability_pre_ready_ungranted "input before ready/without grant ignored/rejected; pre-hello keeps fatal protocol error ($reason)"
+    pending capability_video_framing_unchanged "protocol v1 binary framing/SPS/PPS/frame order/stream_start required fields unchanged vs M3 ($reason)"
+  fi
 
   post_common_snapshots
   analyze_safety
@@ -1062,15 +1130,31 @@ run_lifecycle_mode() {
   preflight_abort_if_failed "lifecycle" || aborted=1
   if (( aborted == 1 )); then return 1; fi
 
-  local reason
-  reason="$(pending_reason)"
-  pending lifecycle_session_end_disconnect "Bye/EOF/disconnect during active touch+pen: release_all reason=session_end|disconnect|bye, input: released, no actions after ($reason)"
-  pending lifecycle_stop_signals "SIGINT/SIGTERM/SIGHUP/vt-host stop: release_all reason=stop, exit 0 ≤5s, exact M3 cleanup, no input thread/process leak ($reason)"
-  pending lifecycle_sigkill_stale "SIGKILL active fake-input session: no stuck process/state, stale exit 3, next start/stop recovers, fresh capabilities ($reason)"
-  pending lifecycle_no_stuck_pointer_pen "release_all releases button/modifiers/pen tool/pressure; no ghost click/drag or stuck tool ($reason)"
-  pending lifecycle_no_uinput_leak "/sys/class/input + /dev/input show no leftover Virtual Tablet devices or /dev/uinput fd leak ($reason)"
-  pending lifecycle_real_sigkill_uinput "operator-only real /dev/uinput SIGKILL probe: kernel removes devices, compositor sees no stuck state ($reason)"
-  pending lifecycle_m3_protected_resources "state schema/status/stop unchanged; protected outputs DP-2/DP-3/DP-5 and tcp:27100 mapping untouched ($reason)"
+  if (( HOST_M4_READY == 1 )); then
+    run_m4_helper lifecycle "$CONCURRENCY_SECONDS"
+    validate_actions_jsonl "$RUN_DIR/life-disconnect.actions.jsonl" "life_disconnect_action"
+    validate_actions_jsonl "$RUN_DIR/life-session-end.actions.jsonl" "life_session_end_action"
+    validate_actions_jsonl "$RUN_DIR/life-sigint.actions.jsonl" "life_sigint_action"
+    validate_actions_jsonl "$RUN_DIR/life-sigterm.actions.jsonl" "life_sigterm_action"
+    validate_actions_jsonl "$RUN_DIR/life-sighup.actions.jsonl" "life_sighup_action"
+    validate_actions_jsonl "$RUN_DIR/life-stop-command.actions.jsonl" "life_stop_command_action"
+    validate_actions_jsonl "$RUN_DIR/life-sigkill.actions.jsonl" "life_sigkill_action"
+    local lname lprefix
+    for lname in life-disconnect life-session-end life-sigint life-sigterm life-sighup life-stop-command life-sigkill life-sigkill-recover; do
+      lprefix="${lname//-/_}_markers"
+      validate_input_markers "$RUN_DIR/$lname.host.log" "$lprefix"
+    done
+  else
+    local reason
+    reason="$(pending_reason)"
+    pending lifecycle_session_end_disconnect "Bye/EOF/disconnect during active touch+pen: release_all reason=session_end|disconnect|bye, input: released, no actions after ($reason)"
+    pending lifecycle_stop_signals "SIGINT/SIGTERM/SIGHUP/vt-host stop: release_all reason=stop, exit 0 ≤5s, exact M3 cleanup, no input thread/process leak ($reason)"
+    pending lifecycle_sigkill_stale "SIGKILL active fake-input session: no stuck process/state, stale exit 3, next start/stop recovers, fresh capabilities ($reason)"
+    pending lifecycle_no_stuck_pointer_pen "release_all releases button/modifiers/pen tool/pressure; no ghost click/drag or stuck tool ($reason)"
+    pending lifecycle_no_uinput_leak "/sys/class/input + /dev/input show no leftover Virtual Tablet devices or /dev/uinput fd leak ($reason)"
+    pending lifecycle_real_sigkill_uinput "operator-only real /dev/uinput SIGKILL probe: kernel removes devices, compositor sees no stuck state ($reason)"
+    pending lifecycle_m3_protected_resources "state schema/status/stop unchanged; protected outputs DP-2/DP-3/DP-5 and tcp:27100 mapping untouched ($reason)"
+  fi
 
   post_common_snapshots
   analyze_safety
@@ -1093,14 +1177,21 @@ run_concurrency_mode() {
   preflight_abort_if_failed "concurrency" || aborted=1
   if (( aborted == 1 )); then return 1; fi
 
-  local reason
-  reason="$(pending_reason)"
-  pending concurrency_input_flood "loopback video stream + continuous mixed input (120Hz touch + 240Hz pen/history/palm/cancel/bursts) for ${CONCURRENCY_SECONDS}s ($reason)"
-  pending concurrency_video_fps_unaffected "video send/capture/tablet fps within 58–62 and no sustained drop versus baseline while flooding input ($reason)"
-  pending concurrency_video_drops_unaffected "capture drops steady-state bounded/no degradation; stream summary valid; no host errors/panics ($reason)"
-  pending concurrency_input_counters_bounded "bounded queue/rate limit: accepted/rejected/dropped/suppressed_touch consistent with sent events, single session ($reason)"
-  pending concurrency_latency_honest "input stats/summary latency avg/max parse and report actuals honestly against avg≤10ms/max≤50ms targets ($reason)"
-  pending concurrency_cleanup_safety "stop releases all (release_all), fake-sink cursor/sysfs/monitors unchanged, M3 cleanup exact ($reason)"
+  if (( HOST_M4_READY == 1 )); then
+    run_m4_helper concurrency "$CONCURRENCY_SECONDS"
+    validate_actions_jsonl "$RUN_DIR/conc-flood.actions.jsonl" "conc_flood_action"
+    validate_input_markers "$RUN_DIR/conc-flood.host.log" "conc_flood_markers"
+    validate_input_markers "$RUN_DIR/conc-baseline.host.log" "conc_baseline_markers"
+  else
+    local reason
+    reason="$(pending_reason)"
+    pending concurrency_input_flood "loopback video stream + continuous mixed input (120Hz touch + 240Hz pen/history/palm/cancel/bursts) for ${CONCURRENCY_SECONDS}s ($reason)"
+    pending concurrency_video_fps_unaffected "video send/capture/tablet fps within 58–62 and no sustained drop versus baseline while flooding input ($reason)"
+    pending concurrency_video_drops_unaffected "capture drops steady-state bounded/no degradation; stream summary valid; no host errors/panics ($reason)"
+    pending concurrency_input_counters_bounded "bounded queue/rate limit: accepted/rejected/dropped/suppressed_touch consistent with sent events, single session ($reason)"
+    pending concurrency_latency_honest "input stats/summary latency avg/max parse and report actuals honestly against avg≤10ms/max≤50ms targets ($reason)"
+    pending concurrency_cleanup_safety "stop releases all (release_all), fake-sink cursor/sysfs/monitors unchanged, M3 cleanup exact ($reason)"
+  fi
 
   post_common_snapshots
   analyze_safety
