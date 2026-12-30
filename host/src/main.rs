@@ -357,6 +357,11 @@ struct StartArgs {
     #[arg(long, value_enum, value_name = "touch|pen|all")]
     force_no_input: Option<ForceNoInputChoice>,
 
+    /// Hyprland output fractional scale for the virtual display (1.0..=3.0);
+    /// enlarges desktop content without changing the captured stream size
+    #[arg(long, default_value_t = 1.0, value_name = "SCALE")]
+    scale: f64,
+
     /// Enable extra per-frame/per-NAL tracing on stderr (logs stay concise by default)
     #[arg(long)]
     verbose: bool,
@@ -390,6 +395,11 @@ struct RecordArgs {
     /// Duration to encode in seconds
     #[arg(long, default_value_t = 5)]
     seconds: u32,
+
+    /// Hyprland output fractional scale when creating a temporary output
+    /// (1.0..=3.0); ignored with --output
+    #[arg(long, default_value_t = 1.0, value_name = "SCALE")]
+    scale: f64,
 }
 
 #[derive(Debug, Args)]
@@ -480,6 +490,7 @@ fn run(cli: Cli) -> Result<i32> {
 
 fn run_record(hypr: &Hyprland, args: RecordArgs) -> Result<()> {
     args.video.validate()?;
+    hyprland::validate_scale(args.scale)?;
     if args.seconds == 0 || args.seconds > 3600 {
         bail!("seconds must be between 1 and 3600 (got {})", args.seconds);
     }
@@ -555,19 +566,26 @@ fn create_temp_output(
     width: u32,
     height: u32,
     fps: u32,
+    scale: f64,
 ) -> Result<(String, TempOutputGuard)> {
+    hyprland::validate_scale(scale)?;
     let name = format!("vt-{}-{}", std::process::id(), random_hex(4));
     hyprland::validate_output_name(&name)?;
     let mode = hyprland::format_mode(width, height, fps);
     hypr.create_output(&name)?;
     eprintln!("output created: {name}");
     let guard = TempOutputGuard::new(hypr, name.clone());
-    hypr.configure_output(&name, &mode)
+    hypr.configure_output(&name, &mode, scale)
         .with_context(|| format!("failed to configure temporary output {name}"))?;
     let monitor = hypr
         .wait_for_mode(&name, width, height, fps, Duration::from_secs(3))
         .with_context(|| format!("temporary output {name} did not reach mode {mode}"))?;
-    eprintln!("output configured: {} mode={} scale=1", monitor.name, mode);
+    eprintln!(
+        "output configured: {} mode={} scale={}",
+        monitor.name,
+        mode,
+        hyprland::format_scale(scale)
+    );
     Ok((name, guard))
 }
 
@@ -607,8 +625,13 @@ fn run_record_live(hypr: &Hyprland, args: RecordArgs, cursor_enabled: bool) -> R
         eprintln!("record: attaching to existing output {name} (will not remove)");
         (name, monitor.width, monitor.height, args.video.fps)
     } else {
-        let (name, guard) =
-            create_temp_output(hypr, args.video.width, args.video.height, args.video.fps)?;
+        let (name, guard) = create_temp_output(
+            hypr,
+            args.video.width,
+            args.video.height,
+            args.video.fps,
+            args.scale,
+        )?;
         temp_guard = Some(guard);
         (name, args.video.width, args.video.height, args.video.fps)
     };
@@ -990,7 +1013,7 @@ impl SessionController for HostSessionController<'_> {
             }
         };
         eprintln!(
-            "negotiation: requested_mode={} tablet_mode={} rates=[{}] preferred={:.2} target_fps={} caps={}x{} -> chosen={} requested_fps={} reason={} origin={}",
+            "negotiation: requested_mode={} tablet_mode={} rates=[{}] preferred={:.2} target_fps={} caps={}x{} -> chosen={} requested_fps={} reason={} origin={} scale={}",
             self.policy.mode.as_str(),
             tablet_mode,
             rates,
@@ -1011,6 +1034,7 @@ impl SessionController for HostSessionController<'_> {
             },
             reason,
             selected.origin.as_str(),
+            hyprland::format_scale(self.lifecycle.state.scale),
         );
         if let Some(reason_text) = &selected.fallback_reason {
             eprintln!(
@@ -1114,6 +1138,7 @@ impl SessionController for HostSessionController<'_> {
 
 fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Result<()> {
     args.video.validate()?;
+    hyprland::validate_scale(args.scale)?;
     if let Some(0) = args.seconds {
         bail!("seconds must be greater than zero");
     }
@@ -1219,7 +1244,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         } else {
             None
         },
-        scale: 1.0,
+        scale: args.scale,
         port,
         serial: None,
         started_at: state::now_unix_secs(),
@@ -1241,7 +1266,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         env!("CARGO_PKG_VERSION")
     );
     println!(
-        "mode-policy: mode={} target_fps={} fixed={}x{}@{} max_width={} max_height={}",
+        "mode-policy: mode={} target_fps={} fixed={}x{}@{} max_width={} max_height={} scale={}",
         policy.mode.as_str(),
         policy.target_fps,
         args.video.width,
@@ -1253,6 +1278,7 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
         args.max_height
             .map(|value| value.to_string())
             .unwrap_or_else(|| "none".to_string()),
+        hyprland::format_scale(args.scale),
     );
     println!(
         "video: {}x{}@{} H.264 Main via {} at {:.2} Mbps, GOP {} frames, color={}{}",
@@ -1283,12 +1309,19 @@ fn run_start(adb_bin: &str, hypr: &Hyprland, dir: &Path, args: StartArgs) -> Res
             )
             .with_context(|| format!("virtual output {name} did not configure"))?;
         eprintln!(
-            "output configured: {} mode={} scale=1",
-            monitor.name, mode_string
+            "output configured: {} mode={} scale={}",
+            monitor.name,
+            mode_string,
+            hyprland::format_scale(args.scale)
         );
         println!(
-            "virtual output: {} ({}x{}@{:.0}, mode {})",
-            monitor.name, monitor.width, monitor.height, monitor.refresh_rate, mode_string
+            "virtual output: {} ({}x{}@{:.0}, mode {}, scale {})",
+            monitor.name,
+            monitor.width,
+            monitor.height,
+            monitor.refresh_rate,
+            mode_string,
+            hyprland::format_scale(args.scale)
         );
     } else {
         // State is still written before any tunnel/streaming side effects.
@@ -1439,6 +1472,9 @@ fn print_status_line(
     let port = state
         .map(|s| s.port.to_string())
         .unwrap_or_else(|| "-".to_string());
+    let scale = state
+        .map(|s| hyprland::format_scale(s.scale))
+        .unwrap_or_else(|| "-".to_string());
     let serial = state
         .and_then(|s| s.serial.clone())
         .unwrap_or_else(|| "-".to_string());
@@ -1451,7 +1487,7 @@ fn print_status_line(
         .unwrap_or_else(|| "-".to_string());
     let metrics = state.and_then(|s| s.session.as_ref()).or(last_session);
     println!(
-        "status: {status} pid={pid} output={output} mode={mode} port={port} serial={serial} started_at={started_at} uptime_s={uptime_s} source={source} stale={}{}",
+        "status: {status} pid={pid} output={output} mode={mode} scale={scale} port={port} serial={serial} started_at={started_at} uptime_s={uptime_s} source={source} stale={}{}",
         if stale { "yes" } else { "no" },
         status_metrics_suffix(metrics),
     );
@@ -1494,7 +1530,7 @@ fn run_status(dir: &Path) -> Result<i32> {
                 .map(|pid| pid.to_string())
                 .unwrap_or_else(|| "-".to_string());
             println!(
-                "status: running pid={owner} output=- mode=- port=- serial=- started_at=- uptime_s=0 source=- stale=no{}",
+                "status: running pid={owner} output=- mode=- scale=- port=- serial=- started_at=- uptime_s=0 source=- stale=no{}",
                 status_metrics_suffix(last_session.as_ref())
             );
             Ok(0)
@@ -1760,6 +1796,47 @@ mod tests {
         );
         assert_eq!(after.hyprctl.as_deref(), Some("/tmp/fake-hyprctl"));
         assert!(matches!(after.command, Command::Stop));
+    }
+
+    #[test]
+    fn parses_scale_flag_and_defaults() {
+        let start = Cli::try_parse_from([
+            "vt-host",
+            "start",
+            "--source",
+            "test-pattern",
+            "--no-adb",
+            "--scale",
+            "1.5",
+        ])
+        .unwrap();
+        match start.command {
+            Command::Start(args) => assert_eq!(args.scale, 1.5),
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let default_start =
+            Cli::try_parse_from(["vt-host", "start", "--source", "test-pattern"]).unwrap();
+        match default_start.command {
+            Command::Start(args) => assert_eq!(args.scale, 1.0),
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let record = Cli::try_parse_from([
+            "vt-host",
+            "record",
+            "--source",
+            "hyprland",
+            "--out",
+            "/tmp/out.h264",
+            "--scale",
+            "1.25",
+        ])
+        .unwrap();
+        match record.command {
+            Command::Record(args) => assert_eq!(args.scale, 1.25),
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 
     #[test]

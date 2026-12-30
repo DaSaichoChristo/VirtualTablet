@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use vt_host::protocol::{
     decode_media_header, encode_client_line, ClientMessage, ColorInfo, DeviceInfo, HostMessage,
-    PROTOCOL_VERSION,
+    InputRequest, PROTOCOL_VERSION,
 };
 use vt_host::state::{self, HostState};
 
@@ -65,13 +65,17 @@ if [ "$1" = "-j" ] && [ "$2" = "monitors" ]; then
     w=1920
     h=1200
     r=60.0
+    sc=1
     if [ -f "$DIR/mode" ]; then
       set -- $(cat "$DIR/mode")
       w=$1
       h=$2
       r=$3
     fi
-    printf ',{"id":99,"name":"%s","width":%s,"height":%s,"refreshRate":%s,"scale":1}' "$name" "$w" "$h" "$r"
+    if [ -f "$DIR/scale" ]; then
+      sc=$(cat "$DIR/scale")
+    fi
+    printf ',{"id":99,"name":"%s","width":%s,"height":%s,"refreshRate":%s,"scale":%s}' "$name" "$w" "$h" "$r" "$sc"
   fi
   printf ']\n'
   exit 0
@@ -86,12 +90,13 @@ if [ "$1" = "output" ] && [ "$2" = "create" ]; then
 fi
 if [ "$1" = "output" ] && [ "$2" = "remove" ]; then
   if [ -f "$DIR/created" ] && [ "$(cat "$DIR/created")" = "$3" ]; then
-    rm -f "$DIR/created" "$DIR/mode"
+    rm -f "$DIR/created" "$DIR/mode" "$DIR/scale"
   fi
   exit 0
 fi
 if [ "$1" = "eval" ]; then
   printf '%s\n' "$2" | sed -n 's/.*mode = "\([0-9][0-9]*\)x\([0-9][0-9]*\)@\([0-9][0-9]*\)".*/\1 \2 \3/p' > "$DIR/mode"
+  printf '%s\n' "$2" | sed -n 's/.*scale = \([0-9][0-9.]*\).*/\1/p' > "$DIR/scale"
   exit 0
 fi
 exit 0
@@ -586,6 +591,150 @@ fn auto_mode_live_no_adb_recreates_output_only_between_sessions() {
         "fake output was not removed"
     );
     assert!(read_optional(&tmp.path.join("adb.log")).is_empty());
+}
+
+#[test]
+fn scale_flag_configures_output_state_geometry_and_keeps_stream_size() {
+    let tmp = TempDir::new("scale");
+    let hyprctl = mode_tracking_fake_hyprctl(&tmp.path);
+    let adb = fake_adb(&tmp.path);
+    let runtime = tmp.path.join("runtime");
+    let log_path = tmp.path.join("host.log");
+    let runtime_s = runtime.to_string_lossy().to_string();
+    let hypr_s = hyprctl.to_string_lossy().to_string();
+    let adb_s = adb.to_string_lossy().to_string();
+    let actions_path = tmp.path.join("actions.jsonl");
+    let actions_s = actions_path.to_string_lossy().to_string();
+
+    // Invalid scales are rejected before any Hyprland/state side effects.
+    for bad in ["0.5", "3.5", "0", "-1", "NaN", "inf"] {
+        let scale_arg = format!("--scale={bad}");
+        let result = Command::new(BIN)
+            .args([
+                "--runtime-dir",
+                runtime_s.as_str(),
+                "--hyprctl",
+                hypr_s.as_str(),
+                "--adb",
+                adb_s.as_str(),
+                "start",
+                "--source",
+                "hyprland",
+                "--no-adb",
+                scale_arg.as_str(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "--scale {bad} should fail");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("scale"), "stderr: {stderr}");
+    }
+    assert!(
+        !runtime.exists(),
+        "invalid scale must not create state/lock"
+    );
+    assert!(
+        read_optional(&tmp.path.join("hypr.log")).is_empty(),
+        "invalid scale must not invoke hyprctl"
+    );
+
+    let child_args: Vec<String> = [
+        "--runtime-dir",
+        runtime_s.as_str(),
+        "--hyprctl",
+        hypr_s.as_str(),
+        "--adb",
+        adb_s.as_str(),
+        "start",
+        "--source",
+        "hyprland",
+        "--no-adb",
+        "--port",
+        "0",
+        "--scale",
+        "1.5",
+        "--input-sink",
+        "fake",
+        "--input-log",
+        actions_s.as_str(),
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let mut child = spawn_host(&child_args, &log_path);
+    let (token, port, _) = wait_ready(&log_path, &mut child);
+    let state: HostState = serde_json::from_slice(&fs::read(state::state_path(&runtime)).unwrap())
+        .expect("valid state json");
+    assert_eq!(state.scale, 1.5);
+    assert_eq!(state.mode.as_deref(), Some("1920x1200@60"));
+    let output = state.output.clone().unwrap();
+    let hypr_log = read_optional(&tmp.path.join("hypr.log"));
+    assert!(
+        hypr_log.contains("scale = 1.5"),
+        "hl.monitor must include requested scale:\n{hypr_log}"
+    );
+    let startup_log = read_optional(&log_path);
+    assert!(
+        startup_log.contains("scale=1.5"),
+        "startup log should include real scale:\n{startup_log}"
+    );
+
+    let mut stream = connect(port);
+    send(
+        &mut stream,
+        &encode_client_line(&ClientMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            token: token.clone(),
+            device: device(1920, 1200, &[60.0, 90.0], 60.0),
+            codecs: vec!["h264".to_string()],
+            input: Some(InputRequest {
+                version: 1,
+                touch: true,
+                pen: true,
+                max_contacts: 4,
+            }),
+        })
+        .unwrap(),
+    );
+    let _ = assert_stream_start(read_json(&mut stream), 1920, 1200, 60);
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let log = read_optional(&log_path);
+            log.contains("input: geometry mismatch output=")
+                && log.contains("logical=1280x800")
+                && log.contains("stream=1920x1200")
+                && log.contains("input: pen mapping=output rect=0,0,1280,800")
+        }),
+        "scale geometry log missing:\n{}",
+        read_optional(&log_path)
+    );
+    drop(stream);
+    let log = read_optional(&log_path);
+    assert!(
+        log.contains(&format!(
+            "output configured: {output} mode=1920x1200@60 scale=1.5"
+        )),
+        "output configured marker missing:\n{log}"
+    );
+    assert!(
+        log.contains("stream_start: session=") && log.contains("source=hyprland/"),
+        "stream_start missing:\n{log}"
+    );
+    assert!(
+        !log.contains("scale=1 "),
+        "hardcoded scale=1 remains in log:\n{log}"
+    );
+
+    stop_with_sigint(&mut child, &log_path);
+    let status = Command::new(BIN)
+        .args(["--runtime-dir", runtime_s.as_str(), "status"])
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(3));
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(status_out.contains("status: stopped"), "{status_out}");
+    assert!(status_out.contains("scale=-"), "{status_out}");
+    assert!(!state::state_path(&runtime).exists());
 }
 
 #[test]

@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 
 pub const OUTPUT_PREFIX: &str = "vt-";
 
+/// Allowed range for the Hyprland output scale (`--scale`).
+pub const MIN_SCALE: f64 = 1.0;
+pub const MAX_SCALE: f64 = 3.0;
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Monitor {
     pub name: String,
@@ -136,6 +140,39 @@ pub fn format_mode(width: u32, height: u32, fps: u32) -> String {
     format!("{width}x{height}@{fps}")
 }
 
+/// Validate a requested Hyprland output scale.
+pub fn validate_scale(scale: f64) -> Result<()> {
+    if !scale.is_finite() || !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
+        bail!(
+            "scale must be a finite number between {MIN_SCALE:.1} and {MAX_SCALE:.1} (got {scale})"
+        );
+    }
+    Ok(())
+}
+
+/// Format a validated scale for logs and Lua. `1.0` prints as `1` (keeping the
+/// existing `scale=1` log contract), while fractional scales keep their decimal
+/// value (e.g. `1.5`, `1.25`).
+pub fn format_scale(scale: f64) -> String {
+    if scale.fract() == 0.0 {
+        format!("{}", scale as i64)
+    } else {
+        format!("{scale}")
+    }
+}
+
+/// Build the `hl.monitor` Lua snippet used by `hyprctl eval`.
+pub fn monitor_lua(name: &str, mode: &str, scale: f64) -> Result<String> {
+    validate_output_name(name)?;
+    validate_mode(mode)?;
+    validate_scale(scale)?;
+    // All values were validated above; no untrusted text reaches the Lua eval.
+    Ok(format!(
+        "hl.monitor({{ output = \"{name}\", mode = \"{mode}\", position = \"auto\", scale = {} }})",
+        format_scale(scale)
+    ))
+}
+
 pub fn parse_monitors(json: &str) -> Result<Vec<Monitor>> {
     let monitors: Vec<Monitor> =
         serde_json::from_str(json).context("failed to parse `hyprctl -j monitors` JSON")?;
@@ -242,13 +279,8 @@ impl Hyprland {
         Ok(())
     }
 
-    pub fn configure_output(&self, name: &str, mode: &str) -> Result<()> {
-        validate_output_name(name)?;
-        validate_mode(mode)?;
-        // Both values were validated above; no untrusted text reaches the Lua eval.
-        let lua = format!(
-            "hl.monitor({{ output = \"{name}\", mode = \"{mode}\", position = \"auto\", scale = 1 }})"
-        );
+    pub fn configure_output(&self, name: &str, mode: &str, scale: f64) -> Result<()> {
+        let lua = monitor_lua(name, mode, scale)?;
         self.run(&["eval", &lua])?;
         Ok(())
     }
@@ -424,6 +456,42 @@ mod tests {
         assert_eq!(monitors[1].height, 1200);
         assert_eq!(monitors[1].refresh_rate, 60.0);
         assert!(parse_monitors("not json").is_err());
+    }
+
+    #[test]
+    fn validates_scales() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 2.5, 3.0] {
+            assert!(validate_scale(scale).is_ok(), "{scale}");
+        }
+        for scale in [
+            0.0,
+            -1.0,
+            0.999,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            3.0001,
+            10.0,
+        ] {
+            assert!(validate_scale(scale).is_err(), "should reject {scale}");
+        }
+        assert_eq!(format_scale(1.0), "1");
+        assert_eq!(format_scale(1.5), "1.5");
+        assert_eq!(format_scale(1.25), "1.25");
+    }
+
+    #[test]
+    fn monitor_lua_includes_requested_scale() {
+        let lua = monitor_lua("vt-1234-abcd1234", "1920x1200@60", 1.5).unwrap();
+        assert_eq!(
+            lua,
+            "hl.monitor({ output = \"vt-1234-abcd1234\", mode = \"1920x1200@60\", position = \"auto\", scale = 1.5 })"
+        );
+        let lua_one = monitor_lua("vt-1234-abcd1234", "1920x1200@60", 1.0).unwrap();
+        assert!(lua_one.contains("scale = 1 }"), "{lua_one}");
+        assert!(monitor_lua("vt-1234-abcd1234", "1920x1200@60", 0.5).is_err());
+        assert!(monitor_lua("vt-1234-abcd1234", "1920x1200@60", 4.0).is_err());
+        assert!(monitor_lua("DP-2", "1920x1200@60", 1.5).is_err());
     }
 
     #[test]

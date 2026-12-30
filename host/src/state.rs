@@ -518,10 +518,11 @@ pub fn recover_stale(dir: &Path, hypr: &Hyprland, adb_bin: &str) -> Result<Optio
         );
     }
     eprintln!(
-        "stale state: pid={} output={} mode={} port={} serial={} started_at={} source={} output_created={} tunnel_added={}",
+        "stale state: pid={} output={} mode={} scale={} port={} serial={} started_at={} source={} output_created={} tunnel_added={}",
         state.pid,
         state.output.as_deref().unwrap_or("none"),
         state.mode.as_deref().unwrap_or("none"),
+        hyprland::format_scale(state.scale),
         state.port,
         state.serial.as_deref().unwrap_or("none"),
         state.started_at,
@@ -651,10 +652,12 @@ impl HostLifecycle {
             .context("configure_output called before create_output")?;
         let mode = hyprland::format_mode(width, height, fps);
         hyprland::validate_mode(&mode)?;
-        // State already carries this mode; flush before configuring.
+        hyprland::validate_scale(self.state.scale)?;
+        // State already carries this mode/scale; flush before configuring.
         self.state.mode = Some(mode.clone());
         self.write_state()?;
-        self.hypr.configure_output(&output, &mode)?;
+        self.hypr
+            .configure_output(&output, &mode, self.state.scale)?;
         Ok(())
     }
 
@@ -722,8 +725,9 @@ impl HostLifecycle {
         }
 
         let configure_result = (|| -> Result<()> {
+            hyprland::validate_scale(self.state.scale)?;
             self.hypr
-                .configure_output(&name, &mode)
+                .configure_output(&name, &mode, self.state.scale)
                 .with_context(|| format!("failed to configure recreated output `{name}`"))?;
             let monitor = self
                 .hypr
@@ -731,7 +735,12 @@ impl HostLifecycle {
                 .with_context(|| {
                     format!("recreated virtual output {name} did not reach mode {mode}")
                 })?;
-            eprintln!("output configured: {} mode={} scale=1", monitor.name, mode);
+            eprintln!(
+                "output configured: {} mode={} scale={}",
+                monitor.name,
+                mode,
+                hyprland::format_scale(self.state.scale)
+            );
             Ok(())
         })();
         if let Err(error) = configure_result {

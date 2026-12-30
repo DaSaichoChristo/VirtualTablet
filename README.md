@@ -23,6 +23,19 @@ maps to an ephemeral host-run-scoped uinput tablet. Input is negotiated through
 optional `hello.input` / `stream_start.input` fields and is never required for
 streaming (see `protocol/README.md` and `docs/m4-architecture.md`).
 
+Host display scale flag on `start` (and `record --source hyprland` when it
+creates a temporary output):
+
+- `--scale SCALE` (default `1.0`, finite `1.0..=3.0`, fractional values such as
+  `1.25`, `1.5`, `2.0` supported): configures the Hyprland headless output with
+  `hl.monitor(... scale = SCALE)` so desktop content appears larger on the
+  tablet as a HiDPI display. The captured video stream and `stream_start` keep
+  the negotiated physical dimensions (e.g. `1920x1200`); input geometry uses
+  the Hyprland logical size `floor(physical / scale)` (e.g. `1280x800` for
+  `1920x1200` at `1.5`). Invalid values are rejected before any output,
+  tunnel, or state side effect, and the chosen scale is recorded in
+  `state.json` / `status` and recovery logs.
+
 Host input flags on `start`:
 
 - `--input auto|off` (default `auto`): `off` is a hard disable (no probe, no
@@ -182,6 +195,9 @@ Useful options:
 # 10-minute engineering run, exit after the first session
 ./target/release/vt-host start --once --seconds 600
 
+# Larger desktop content on the tablet (HiDPI display scaling)
+./target/release/vt-host start --scale 1.5
+
 # Different bitrate/encoder
 ./target/release/vt-host start --bitrate 12M --encoder x264
 
@@ -243,7 +259,7 @@ Useful options:
 ```
 
 `status` fields include the standard state fields (`pid`, `output`, `mode`,
-`port`, `serial`, `started_at`, `uptime_s`, `source`, `stale`) plus session
+`scale`, `port`, `serial`, `started_at`, `uptime_s`, `source`, `stale`) plus session
 metrics: `session_id`, `send_fps`, `send_mbps`, `capture_fps`,
 `capture_drops`, `capture_to_send_avg_ms`, `capture_to_send_max_ms`, and
 `last_summary_at` (RFC 3339 UTC of the last metrics update, or `-`; all session
