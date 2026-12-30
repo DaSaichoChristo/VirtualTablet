@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -802,6 +802,66 @@ fn handle_connection<C: SessionController>(
     }
 }
 
+/// One-shot startup gate between the first and second rawvideo frame written
+/// to FFmpeg. FFmpeg/VAAPI can buffer several captured frames while it
+/// initializes and then emit them back-to-back; MPEG-TS `-flush_packets 1`
+/// would forward that startup burst to the tablet, overflowing its small
+/// decoder queue before the first GOP finishes configuring. Holding the stdin
+/// writer after the first frame until that first access unit is on the wire
+/// lets the encoder initialize with only one frame queued, so the following
+/// frames stay paced by capture (~60 fps). It never delays steady-state frames.
+struct EncoderWarmupGate {
+    state: Mutex<WarmupGateState>,
+    cv: Condvar,
+}
+
+struct WarmupGateState {
+    released: bool,
+    /// Earliest instant the next frame may be written (keeps the first two
+    /// frames one frame period apart instead of back-to-back).
+    not_before: Option<Instant>,
+}
+
+impl Default for EncoderWarmupGate {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(WarmupGateState {
+                released: false,
+                not_before: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+impl EncoderWarmupGate {
+    fn open_after(&self, delay: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.released = true;
+        state.not_before = Some(Instant::now() + delay);
+        self.cv.notify_all();
+    }
+
+    fn wait_open(&self, stop: &AtomicBool) {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let now = Instant::now();
+            let mut wait = Duration::from_millis(20);
+            if state.released {
+                match state.not_before {
+                    Some(at) if now < at => wait = wait.min(at - now),
+                    _ => return,
+                }
+            }
+            let (guard, _) = self.cv.wait_timeout(state, wait).unwrap();
+            state = guard;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct QueuedFrame {
     stamp: FrameStamp,
@@ -1016,6 +1076,10 @@ fn stream_frames<C: SessionController>(
     let mut writer_handle: Option<thread::JoinHandle<()>> = None;
     let timestamps: Arc<Mutex<VecDeque<QueuedFrame>>> = Arc::new(Mutex::new(VecDeque::new()));
     let writer_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let encoder_warmup_gate: Option<Arc<EncoderWarmupGate>> = plan
+        .capture
+        .as_ref()
+        .map(|_| Arc::new(EncoderWarmupGate::default()));
 
     if let Some(target) = &plan.capture {
         let stdin = child_guard
@@ -1041,11 +1105,13 @@ fn stream_frames<C: SessionController>(
         let writer_stop = capture_stop.clone();
         let writer_timestamps = timestamps.clone();
         let writer_error_slot = writer_error.clone();
+        let writer_gate = encoder_warmup_gate.clone();
         let mut encoder_stdin = stdin;
         writer_handle = Some(
             thread::Builder::new()
                 .name("vt-encoder-stdin".to_string())
                 .spawn(move || {
+                    let mut wrote_first = false;
                     while let Some(frame) = writer_sink.take(&writer_stop) {
                         // Push before writing so the output AU can never outrun its
                         // timestamp (no B-frames => strict FIFO mapping). `handed_at`
@@ -1066,6 +1132,15 @@ fn stream_frames<C: SessionController>(
                             *writer_error_slot.lock().unwrap() =
                                 Some(format!("encoder stdin write failed: {error}"));
                             break;
+                        }
+                        if !wrote_first {
+                            wrote_first = true;
+                            if let Some(gate) = &writer_gate {
+                                // Wait until the first AU is on the wire so FFmpeg
+                                // has finished initializing with only one frame
+                                // queued (no startup back-to-back burst).
+                                gate.wait_open(&writer_stop);
+                            }
                         }
                     }
                 })
@@ -1314,6 +1389,12 @@ fn stream_frames<C: SessionController>(
                     let sent_at = Instant::now();
                     frames_sent += 1;
                     bytes_sent += packet.len() as u64;
+                    if frames_sent == 1 {
+                        if let Some(gate) = &encoder_warmup_gate {
+                            let frame_period = Duration::from_micros(1_000_000 / fps as u64);
+                            gate.open_after(frame_period);
+                        }
+                    }
                     if let Some(frame) = stamp {
                         let latency_ms = sent_at
                             .saturating_duration_since(frame.stamp.captured_at)
@@ -1690,6 +1771,40 @@ mod tests {
         let stop = AtomicBool::new(true);
         let deadline = Instant::now() + Duration::from_secs(1);
         assert!(wait_for_client(&rx, &stop, deadline).unwrap().is_none());
+    }
+
+    #[test]
+    fn encoder_warmup_gate_blocks_until_opened_and_aborts_on_stop() {
+        let gate = Arc::new(EncoderWarmupGate::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let gate = gate.clone();
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let started = Instant::now();
+                gate.wait_open(&stop);
+                started.elapsed()
+            })
+        };
+        thread::sleep(Duration::from_millis(30));
+        gate.open_after(Duration::from_millis(15));
+        let waited = waiter.join().unwrap();
+        assert!(waited >= Duration::from_millis(40));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let gate = gate.clone();
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let started = Instant::now();
+                gate.wait_open(&stop);
+                started.elapsed()
+            })
+        };
+        thread::sleep(Duration::from_millis(20));
+        stop.store(true, Ordering::SeqCst);
+        let waited = waiter.join().unwrap();
+        assert!(waited < Duration::from_millis(500));
     }
 
     #[test]

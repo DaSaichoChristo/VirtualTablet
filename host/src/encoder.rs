@@ -157,7 +157,14 @@ pub fn build_ffmpeg_args_tuned(
     match &config.input {
         InputMode::TestPattern { pattern } => {
             if config.realtime {
+                // `-re` defaults to a ~0.5 s initial burst, which reaches the
+                // tablet before its decoder is configured and overflows the
+                // client queue under low-latency MPEG-TS framing. A tiny
+                // non-zero initial burst suppresses that startup dump (passing
+                // literal 0 leaves FFmpeg's default burst in place on n9.x).
                 args.push("-re".into());
+                args.push("-readrate_initial_burst".into());
+                args.push("0.001".into());
             }
             args.extend([
                 "-f".into(),
@@ -462,6 +469,7 @@ mod tests {
             ["-f".to_string(), "h264".to_string(), "pipe:1".to_string()]
         );
         assert!(args.contains(&"-re".to_string()));
+        assert_eq!(arg_value(&args, "-readrate_initial_burst"), Some("0.001"));
         assert!(args.contains(&"testsrc2=size=1920x1200:rate=60".to_string()));
         assert_eq!(arg_value(&args, "-async_depth"), Some("1"));
         assert!(!args.contains(&"-y".to_string()));
@@ -518,6 +526,7 @@ mod tests {
             "rawvideo live stream must not pass -t: {args:?}"
         );
         assert!(!args.contains(&"-re".to_string()));
+        assert_eq!(arg_value(&args, "-readrate_initial_burst"), None);
         assert_eq!(arg_value(&args, "-f"), Some("rawvideo"));
         assert_eq!(arg_value(&args, "-pix_fmt"), Some("bgr0"));
         assert_eq!(arg_value(&args, "-video_size"), Some("1920x1200"));
