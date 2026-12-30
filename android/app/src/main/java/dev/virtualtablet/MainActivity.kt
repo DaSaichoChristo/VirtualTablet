@@ -19,6 +19,8 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import dev.virtualtablet.input.InputController
+import dev.virtualtablet.input.InputGrant
 import dev.virtualtablet.stream.DeviceSummary
 import dev.virtualtablet.stream.StreamListener
 import dev.virtualtablet.stream.StreamSession
@@ -36,6 +38,7 @@ import kotlin.math.round
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: SurfaceView
     private lateinit var statsView: TextView
+    private lateinit var inputController: InputController
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var port = 27100
@@ -58,6 +61,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             mainHandler.post {
                 if (isFinishing || isDestroyed || !resumed) return@post
                 streamActive = false
+                inputController.setStreamActive(false)
                 statsView.text = message
                 statsView.visibility = TextView.VISIBLE
             }
@@ -90,6 +94,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     if (!showStats) statsView.visibility = TextView.GONE
                 }
                 streamFps = fps
+                inputController.onStreamStarted(width, height)
                 // Re-apply on every (re)connect, not only the first: the panel
                 // mode may have been reverted while disconnected, and applyRefreshRate
                 // always logs what it did, so each stream start leaves a log trail.
@@ -124,8 +129,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             mainHandler.post {
                 if (isFinishing || isDestroyed || !resumed) return@post
                 streamActive = false
+                inputController.setStreamActive(false)
                 statsView.visibility = TextView.VISIBLE
                 statsView.text = "Stream failed\n$message"
+            }
+        }
+
+        override fun onInputGranted(grant: InputGrant?) {
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !resumed) return@post
+                if (session == null) return@post
+                inputController.onInputGranted(grant)
             }
         }
     }
@@ -148,6 +162,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         val root = FrameLayout(this)
         surfaceView = SurfaceView(this)
+        inputController = InputController(surfaceView)
         surfaceView.holder.addCallback(this)
         root.addView(
             surfaceView,
@@ -165,6 +180,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setBackgroundColor(Color.argb(150, 0, 0, 0))
             setPadding(STATS_PADDING_H, STATS_PADDING_V, STATS_PADDING_H, STATS_PADDING_V)
             text = "Virtual Tablet — waiting for surface\nport $port\nlast error: none"
+            // Never steal touch/stylus input from the video surface.
+            isClickable = false
+            isLongClickable = false
+            isFocusable = false
         }
         root.addView(
             statsView,
@@ -203,7 +222,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
+        if (hasFocus) {
+            hideSystemBars()
+        } else if (::inputController.isInitialized) {
+            inputController.cancelAll("focus_lost")
+        }
     }
 
     /**
@@ -378,6 +401,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             // (StreamSession remembers the request until the connection is ready).
             session?.requestKeyframe()
         }
+        inputController.onSurfaceChanged()
         if (streamActive && streamFps > 0) {
             // Geometry/format changes can reset the surface's frame-rate hint;
             // keep the compositor aligned with our fixed-rate decoder output.
@@ -387,6 +411,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         Log.i(TAG, "surfaceDestroyed: surfaceValid=${holder.surface.isValid}")
+        inputController.cancelAll("surface_destroyed")
         surfaceReady = false
         surfaceRecreated = false
         currentSurface = null
@@ -409,6 +434,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             device = describeDevice(),
             listener = listener
         )
+        inputController.onSessionAttached(newSession.connectionWriter)
         session = newSession
         newSession.start()
         Log.i(TAG, "session started surface=${surfaceWidth}x${surfaceHeight} port=$port")
@@ -418,6 +444,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val old = session
         session = null
         streamActive = false
+        inputController.onSessionEnded()
         old?.stop()
     }
 
@@ -433,6 +460,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         resumed = true
+        inputController.setResumed(true)
         Log.i(
             TAG,
             "lifecycle: onResume surface=${surfaceWidth}x${surfaceHeight} " +
@@ -445,6 +473,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         // Backgrounding and screen-off/sleep stop the decoder and socket
         // promptly; onResume recreates the decoder and reconnects.
+        inputController.cancelAll("pause")
+        inputController.setResumed(false)
         resumed = false
         Log.i(TAG, "lifecycle: onPause stopping session port=$port")
         stopSession()
@@ -452,6 +482,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onStop() {
+        inputController.cancelAll("stop")
+        inputController.setResumed(false)
         resumed = false
         Log.i(TAG, "lifecycle: onStop stopping session port=$port")
         stopSession()
@@ -459,9 +491,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        inputController.cancelAll("destroy")
+        inputController.setResumed(false)
         resumed = false
         Log.i(TAG, "lifecycle: onDestroy stopping session port=$port")
         stopSession()
+        inputController.shutdown()
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
