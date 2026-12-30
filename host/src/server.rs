@@ -29,7 +29,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -955,10 +955,204 @@ impl StageLatencies {
 
 type AuMessage = (std::io::Result<Option<AccessUnit>>, Instant);
 
-fn spawn_au_reader(
-    stdout: impl Read + Send + 'static,
-) -> (Receiver<AuMessage>, thread::JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel();
+/// Small bounded queue between the MPEG-TS reader thread and the media/TCP
+/// loop. A catch-up burst is capped to roughly this many frames so the host
+/// cannot overrun the tablet's 8-frame decoder queue after a stall.
+const AU_QUEUE_CAPACITY: usize = 4;
+
+#[derive(Debug)]
+enum AuEvent {
+    Message(AuMessage),
+    /// One or more queued access units were discarded (in stream order).
+    Dropped {
+        count: u64,
+    },
+}
+
+enum AuSlot {
+    Au(AccessUnit, Instant),
+    /// Tombstone preserving where discarded AUs sat relative to queued AUs so
+    /// the media loop can align its capture-timestamp FIFO.
+    Dropped(u64),
+}
+
+struct AuQueueState {
+    slots: VecDeque<AuSlot>,
+    live: usize,
+    terminal: Option<AuMessage>,
+    terminal_taken: bool,
+}
+
+struct AuQueue {
+    capacity: usize,
+    state: Mutex<AuQueueState>,
+    cv: Condvar,
+    dropped: AtomicU64,
+}
+
+fn is_protected_au(au: &AccessUnit) -> bool {
+    au.keyframe || au.parameter_sets().next().is_some()
+}
+
+fn merge_dropped_slot(slots: &mut VecDeque<AuSlot>, idx: usize) {
+    let count = match slots.get(idx) {
+        Some(AuSlot::Au(..)) => 1,
+        Some(AuSlot::Dropped(count)) => *count,
+        None => return,
+    };
+    slots[idx] = AuSlot::Dropped(count);
+    if idx > 0 && matches!(slots.get(idx - 1), Some(AuSlot::Dropped(_))) {
+        let removed = match slots.remove(idx) {
+            Some(AuSlot::Dropped(count)) => count,
+            _ => 0,
+        };
+        if let Some(AuSlot::Dropped(previous)) = slots.get_mut(idx - 1) {
+            *previous += removed;
+        }
+        return;
+    }
+    if idx + 1 < slots.len() && matches!(slots.get(idx + 1), Some(AuSlot::Dropped(_))) {
+        let next = match slots.remove(idx + 1) {
+            Some(AuSlot::Dropped(count)) => count,
+            _ => 0,
+        };
+        if let Some(AuSlot::Dropped(current)) = slots.get_mut(idx) {
+            *current += next;
+        }
+    }
+}
+
+fn push_dropped_back(slots: &mut VecDeque<AuSlot>, count: u64) {
+    if count == 0 {
+        return;
+    }
+    if let Some(AuSlot::Dropped(previous)) = slots.back_mut() {
+        *previous += count;
+    } else {
+        slots.push_back(AuSlot::Dropped(count));
+    }
+}
+
+impl AuQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(AuQueueState {
+                slots: VecDeque::new(),
+                live: 0,
+                terminal: None,
+                terminal_taken: false,
+            }),
+            cv: Condvar::new(),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Never blocks on the consumer. When full, drops the oldest non-keyframe
+    /// AU; SPS/PPS and keyframes are protected. A fresh keyframe supersedes
+    /// the stale backlog ahead of it (everything is dropped back to that
+    /// keyframe), and if only protected frames are queued an incoming
+    /// non-keyframe is dropped instead.
+    fn push_au(&self, au: AccessUnit, read_at: Instant) {
+        let protected = is_protected_au(&au);
+        let mut state = self.state.lock().unwrap();
+        if state.terminal.is_some() || state.terminal_taken {
+            return;
+        }
+        let mut newly_dropped = 0u64;
+        if state.live >= self.capacity {
+            if let Some(idx) = state
+                .slots
+                .iter()
+                .position(|slot| matches!(slot, AuSlot::Au(queued, _) if !is_protected_au(queued)))
+            {
+                // Drop the oldest non-keyframe AU; keyframes/SPS/PPS stay.
+                merge_dropped_slot(&mut state.slots, idx);
+                state.live -= 1;
+                newly_dropped += 1;
+            } else if protected {
+                // Only protected AUs are queued and a keyframe would have to
+                // be dropped: discard everything back to this next keyframe;
+                // the client's keyframe-request recovers if needed.
+                let mut skip = 0u64;
+                let mut live_dropped = 0u64;
+                for slot in state.slots.drain(..) {
+                    match slot {
+                        AuSlot::Dropped(count) => skip += count,
+                        AuSlot::Au(..) => {
+                            skip += 1;
+                            live_dropped += 1;
+                        }
+                    }
+                }
+                if skip > 0 {
+                    state.slots.push_back(AuSlot::Dropped(skip));
+                }
+                state.live = 0;
+                newly_dropped += live_dropped;
+            } else {
+                // Queue holds only protected keyframes/parameter sets; discard
+                // the incoming non-keyframe so queued keyframes stay decodable.
+                push_dropped_back(&mut state.slots, 1);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.cv.notify_one();
+                return;
+            }
+        }
+        state.live += 1;
+        state.slots.push_back(AuSlot::Au(au, read_at));
+        if newly_dropped > 0 {
+            self.dropped.fetch_add(newly_dropped, Ordering::Relaxed);
+        }
+        self.cv.notify_one();
+    }
+
+    fn finish(&self, message: AuMessage) {
+        let mut state = self.state.lock().unwrap();
+        if state.terminal.is_none() && !state.terminal_taken {
+            state.terminal = Some(message);
+            self.cv.notify_all();
+        }
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<AuEvent, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(slot) = state.slots.pop_front() {
+                match slot {
+                    AuSlot::Dropped(count) => return Ok(AuEvent::Dropped { count }),
+                    AuSlot::Au(au, read_at) => {
+                        state.live = state.live.saturating_sub(1);
+                        return Ok(AuEvent::Message((Ok(Some(au)), read_at)));
+                    }
+                }
+            }
+            if let Some(message) = state.terminal.take() {
+                state.terminal_taken = true;
+                return Ok(AuEvent::Message(message));
+            }
+            if state.terminal_taken {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (guard, _) = self.cv.wait_timeout(state, wait).unwrap();
+            state = guard;
+        }
+    }
+}
+
+fn spawn_au_reader(stdout: impl Read + Send + 'static) -> (Arc<AuQueue>, thread::JoinHandle<()>) {
+    let queue = Arc::new(AuQueue::new(AU_QUEUE_CAPACITY));
+    let reader_queue = queue.clone();
     let handle = thread::spawn(move || {
         let mut reader = crate::mpegts::MpegTsReader::new(stdout);
         loop {
@@ -968,29 +1162,27 @@ fn spawn_au_reader(
                     match parse_access_units(&payload) {
                         Ok(units) => {
                             for au in units {
-                                if tx.send((Ok(Some(au)), read_at)).is_err() {
-                                    return;
-                                }
+                                reader_queue.push_au(au, read_at);
                             }
                         }
                         Err(error) => {
-                            let _ = tx.send((Err(error), read_at));
+                            reader_queue.finish((Err(error), read_at));
                             break;
                         }
                     }
                 }
                 Ok(None) => {
-                    let _ = tx.send((Ok(None), Instant::now()));
+                    reader_queue.finish((Ok(None), Instant::now()));
                     break;
                 }
                 Err(error) => {
-                    let _ = tx.send((Err(error), Instant::now()));
+                    reader_queue.finish((Err(error), Instant::now()));
                     break;
                 }
             }
         }
     });
-    (rx, handle)
+    (queue, handle)
 }
 
 fn record_session_metrics<C: SessionController>(controller: &mut C, metrics: &SessionMetrics) {
@@ -1065,7 +1257,7 @@ fn stream_frames<C: SessionController>(
         }
     };
     let mut child_guard = ChildGuard::new(child);
-    let (au_rx, reader_handle) = spawn_au_reader(stdout);
+    let (au_queue, reader_handle) = spawn_au_reader(stdout);
 
     // Live capture pipeline: capture thread -> LatestFrame -> stdin writer thread.
     let capture_stop = Arc::new(AtomicBool::new(false));
@@ -1285,8 +1477,16 @@ fn stream_frames<C: SessionController>(
                 break;
             }
 
-            match au_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok((Ok(Some(au)), au_read_at)) => {
+            match au_queue.recv_timeout(Duration::from_millis(50)) {
+                Ok(AuEvent::Dropped { count }) => {
+                    // Keep the capture-timestamp FIFO aligned with delivered
+                    // AUs by discarding timestamps for the dropped backlog.
+                    let mut queued = timestamps.lock().unwrap();
+                    for _ in 0..count {
+                        queued.pop_front();
+                    }
+                }
+                Ok(AuEvent::Message((Ok(Some(au)), au_read_at))) => {
                     let sps_now = au.nals.iter().find(|nal| nal_type(nal) == Some(7)).cloned();
                     let pps_now = au.nals.iter().find(|nal| nal_type(nal) == Some(8)).cloned();
                     match (&sent_sps, &sent_pps) {
@@ -1425,7 +1625,7 @@ fn stream_frames<C: SessionController>(
                         );
                     }
                 }
-                Ok((Ok(None), _)) => {
+                Ok(AuEvent::Message((Ok(None), _))) => {
                     if let Some(status) = &capture_status {
                         if let Some(error) = status.error() {
                             bail!("{error}");
@@ -1448,7 +1648,7 @@ fn stream_frames<C: SessionController>(
                     }
                     break;
                 }
-                Ok((Err(error), _)) => {
+                Ok(AuEvent::Message((Err(error), _))) => {
                     bail!("reading encoder output: {error}");
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -1487,7 +1687,7 @@ fn stream_frames<C: SessionController>(
                     };
                 let stage_fields = stage_latency.log_fields();
                 eprintln!(
-                    "stream: {:.1} fps, {:.2} Mbps, {} frames total, {} keyframe request(s), send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_drops_interval={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={}",
+                    "stream: {:.1} fps, {:.2} Mbps, {} frames total, {} keyframe request(s), send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_drops_interval={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={} au_queue_dropped={}",
                     send_fps,
                     send_mbps,
                     frames_sent,
@@ -1500,7 +1700,8 @@ fn stream_frames<C: SessionController>(
                     lat_avg,
                     lat_max,
                     stage_fields,
-                    COLOR_LOG_LABEL
+                    COLOR_LOG_LABEL,
+                    au_queue.dropped()
                 );
                 if let Some(input) = &input_session {
                     let snapshot = input.snapshot_interval();
@@ -1567,7 +1768,7 @@ fn stream_frames<C: SessionController>(
                 };
             let stage_fields = total_stage_latency.log_fields();
             eprintln!(
-                "stream summary: {} frames, {:.2} MB sent, {:.1} s, {:.1} fps average, send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={}",
+                "stream summary: {} frames, {:.2} MB sent, {:.1} s, {:.1} fps average, send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={} au_queue_dropped={}",
                 frames_sent,
                 bytes_sent as f64 / 1_000_000.0,
                 elapsed,
@@ -1579,7 +1780,8 @@ fn stream_frames<C: SessionController>(
                 total_latency.avg_ms(),
                 total_latency.max_ms(),
                 stage_fields,
-                COLOR_LOG_LABEL
+                COLOR_LOG_LABEL,
+                au_queue.dropped()
             );
             final_metrics = SessionMetrics {
                 timestamp: unix_now_f64(),
@@ -1805,6 +2007,107 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let waited = waiter.join().unwrap();
         assert!(waited < Duration::from_millis(500));
+    }
+
+    fn test_au(keyframe: bool) -> AccessUnit {
+        AccessUnit {
+            nals: vec![vec![if keyframe { 0x65 } else { 0x41 }, 0x01]],
+            keyframe,
+        }
+    }
+
+    fn test_parameter_set_au() -> AccessUnit {
+        AccessUnit {
+            nals: vec![vec![0x67, 0x42], vec![0x68, 0xce]],
+            keyframe: false,
+        }
+    }
+
+    fn recv_message(queue: &AuQueue) -> std::io::Result<Option<AccessUnit>> {
+        match queue.recv_timeout(Duration::from_millis(1)).unwrap() {
+            AuEvent::Message((result, _)) => result,
+            AuEvent::Dropped { .. } => panic!("expected AU message, got drop marker"),
+        }
+    }
+
+    #[test]
+    fn au_queue_drops_oldest_non_keyframe_and_preserves_keyframe() {
+        let queue = AuQueue::new(4);
+        queue.push_au(test_au(true), Instant::now());
+        for _ in 0..3 {
+            queue.push_au(test_au(false), Instant::now());
+        }
+        queue.push_au(test_au(false), Instant::now());
+        assert_eq!(queue.dropped(), 1);
+        let first = recv_message(&queue).unwrap().unwrap();
+        assert!(first.keyframe, "queued keyframe must be preserved");
+        assert!(matches!(
+            queue.recv_timeout(Duration::from_millis(1)).unwrap(),
+            AuEvent::Dropped { count: 1 }
+        ));
+        for _ in 0..3 {
+            assert!(!recv_message(&queue).unwrap().unwrap().keyframe);
+        }
+    }
+
+    #[test]
+    fn au_queue_protects_parameter_sets_and_bounds_live_frames() {
+        let queue = AuQueue::new(2);
+        queue.push_au(test_parameter_set_au(), Instant::now());
+        queue.push_au(test_au(false), Instant::now());
+        queue.push_au(test_au(false), Instant::now());
+        assert_eq!(queue.dropped(), 1);
+        let first = recv_message(&queue).unwrap().unwrap();
+        assert_eq!(first.parameter_sets().count(), 2);
+        assert!(matches!(
+            queue.recv_timeout(Duration::from_millis(1)).unwrap(),
+            AuEvent::Dropped { count: 1 }
+        ));
+        assert!(!recv_message(&queue).unwrap().unwrap().keyframe);
+    }
+
+    #[test]
+    fn au_queue_fresh_keyframe_evicts_oldest_non_keyframe_only() {
+        let queue = AuQueue::new(4);
+        for _ in 0..4 {
+            queue.push_au(test_au(false), Instant::now());
+        }
+        queue.push_au(test_au(true), Instant::now());
+        assert_eq!(queue.dropped(), 1);
+        assert!(matches!(
+            queue.recv_timeout(Duration::from_millis(1)).unwrap(),
+            AuEvent::Dropped { count: 1 }
+        ));
+        for _ in 0..3 {
+            assert!(!recv_message(&queue).unwrap().unwrap().keyframe);
+        }
+        assert!(recv_message(&queue).unwrap().unwrap().keyframe);
+    }
+
+    #[test]
+    fn au_queue_protected_only_full_queue_clears_back_to_next_keyframe() {
+        let queue = AuQueue::new(1);
+        queue.push_au(test_au(true), Instant::now());
+        queue.push_au(test_au(true), Instant::now());
+        assert_eq!(queue.dropped(), 1);
+        assert!(matches!(
+            queue.recv_timeout(Duration::from_millis(1)).unwrap(),
+            AuEvent::Dropped { count: 1 }
+        ));
+        assert!(recv_message(&queue).unwrap().unwrap().keyframe);
+    }
+
+    #[test]
+    fn au_queue_full_of_protected_frames_drops_incoming_non_keyframe() {
+        let queue = AuQueue::new(1);
+        queue.push_au(test_au(true), Instant::now());
+        queue.push_au(test_au(false), Instant::now());
+        assert_eq!(queue.dropped(), 1);
+        assert!(recv_message(&queue).unwrap().unwrap().keyframe);
+        assert!(matches!(
+            queue.recv_timeout(Duration::from_millis(1)).unwrap(),
+            AuEvent::Dropped { count: 1 }
+        ));
     }
 
     #[test]

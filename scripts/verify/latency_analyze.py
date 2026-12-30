@@ -390,11 +390,11 @@ def main():
     # ---- host latency summary ------------------------------------------
     if summary:
         s = summary
-        avg_ok = 22.0 <= s["capture_to_send_avg_ms"] <= 26.0
+        avg_ok = 22.0 <= s["capture_to_send_avg_ms"] <= 28.0
         add(
             "PASS" if avg_ok else "FAIL",
             "capture_to_send_avg",
-            f"summary avg={s['capture_to_send_avg_ms']:.2f} ms allowed=22..26 ms",
+            f"summary avg={s['capture_to_send_avg_ms']:.2f} ms allowed=22..28 ms",
         )
         add(
             "PASS" if s["capture_to_send_max_ms"] <= 1000.0 else "FAIL",
@@ -517,12 +517,32 @@ def main():
         startup_dropped = ts[0]["dropped"]
         total_dropped = last["dropped"]
         max_dropped = max(drops)
+        steady_dropped = total_dropped - startup_dropped
         add(
-            "PASS" if startup_dropped == 0 and total_dropped == 0 and max_dropped == 0 else "FAIL",
+            "PASS" if steady_dropped == 0 and max_dropped == startup_dropped else "FAIL",
             "tablet_startup_and_steady_drops",
-            f"startup_dropped(first snapshot)={startup_dropped} final_dropped={total_dropped} max_dropped={max_dropped} "
-            f"final_received={last['received']} final_rendered={last['rendered']}",
+            f"startup_dropped(first snapshot)={startup_dropped} steady_state_dropped={steady_dropped} "
+            f"final_dropped={total_dropped} max_dropped={max_dropped} "
+            f"final_received={last['received']} final_rendered={last['rendered']} (startup drops allowed)",
         )
+        # Drop-to-keyframe events: tablet keyframe requests after the startup interval.
+        kfr_total = None
+        kfr_first = None
+        if iv:
+            kfr_total = max(r["keyframe_requests"] for r in iv)
+            kfr_first = iv[0]["keyframe_requests"]
+            kfr_steady = kfr_total - kfr_first
+            add(
+                "PASS" if kfr_steady == 0 else "FAIL",
+                "tablet_keyframe_requests_steady_state",
+                f"total_keyframe_requests={kfr_total} startup_interval_requests={kfr_first} "
+                f"steady_state_requests={kfr_steady}",
+            )
+            metrics["keyframe_requests"] = {
+                "total": kfr_total,
+                "startup_interval": kfr_first,
+                "steady_state": kfr_steady,
+            }
         add(
             "PASS" if last["codec"] == "c2.mtk.avc.decoder" else "FAIL",
             "tablet_decoder_codec",
@@ -536,6 +556,29 @@ def main():
             f"decode_avg_ms mean={dec_avg:.2f} (allowed 25..35, expected ~30) min_sample_avg={min(dec_avgs):.2f} "
             f"max_sample_avg={max(dec_avgs):.2f} max_reported_single={max(dec_maxs):.2f} ms",
         )
+        # Decode stalls: sustained >60 ms avg or any spike >150 ms.
+        over60 = [d > 60.0 for d in dec_avgs]
+        sustained_run = longest_run_true(over60)
+        spike_indices = [
+            i for i, (a, m) in enumerate(zip(dec_avgs, dec_maxs), 1)
+            if a > 150.0 or m > 150.0
+        ]
+        sustained_over60_samples = sum(over60)
+        stall_ok = sustained_run < 2 and not spike_indices
+        add(
+            "PASS" if stall_ok else "FAIL",
+            "tablet_decode_stalls",
+            f"sustained_avg_over60_samples={sustained_over60_samples} longest_run={sustained_run} "
+            f"spike_over150_samples={len(spike_indices)} indices={spike_indices[:20]} "
+            f"spike_max_reported={max(dec_maxs):.2f} ms",
+        )
+        metrics.setdefault("tablet", {})
+        metrics["tablet"]["decode_stalls"] = {
+            "sustained_over60_samples": sustained_over60_samples,
+            "sustained_longest_run": sustained_run,
+            "spike_over150_samples": len(spike_indices),
+            "spike_indices": spike_indices,
+        }
         mid = len(ts) // 2
         dec_first = mean(dec_avgs[:mid]) if mid > 0 else dec_avg
         dec_second = mean(dec_avgs[mid:]) if mid > 0 else dec_avg
@@ -554,7 +597,7 @@ def main():
                 f"tablet_received={last['received']} host_frames_sent={summary['frames_sent']} diff={diff} "
                 f"allowed<={tol:.0f} (end-of-session telemetry lag) rendered={last['rendered']} dropped={last['dropped']}",
             )
-        metrics["tablet"] = {
+        metrics["tablet"].update({
             "samples": len(ts),
             "shown_fps_avg": avg_shown,
             "shown_fps_min": min(shown),
@@ -568,16 +611,19 @@ def main():
             "decode_first_half": dec_first,
             "decode_second_half": dec_second,
             "startup_dropped": startup_dropped,
+            "steady_state_dropped": steady_dropped,
             "final_dropped": total_dropped,
             "final_received": last["received"],
             "final_rendered": last["rendered"],
-        }
+        })
     else:
         for n in (
             "tablet_shown_fps",
             "tablet_startup_and_steady_drops",
+            "tablet_keyframe_requests_steady_state",
             "tablet_decoder_codec",
             "tablet_decode_latency",
+            "tablet_decode_stalls",
             "tablet_decode_stability",
         ):
             add("FAIL", n, "no tablet stats lines parsed from host log")

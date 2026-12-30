@@ -19,6 +19,8 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const STATE_VERSION: u32 = 1;
@@ -567,6 +569,121 @@ pub fn recover_stale(dir: &Path, hypr: &Hyprland, adb_bin: &str) -> Result<Optio
     Ok(Some(state))
 }
 
+struct MetricsJob {
+    seq: u64,
+    state: HostState,
+    metrics: SessionMetrics,
+}
+
+struct MetricsWriterState {
+    pending: Option<MetricsJob>,
+    next_seq: u64,
+    written_seq: u64,
+    stop: bool,
+}
+
+/// Dedicated background writer for per-interval session metrics. The media
+/// thread only swaps a small snapshot into `pending`; the fsync-heavy
+/// `write_state_atomic` + `write_last_session` pair runs on this worker.
+struct MetricsWriter {
+    shared: Arc<(Mutex<MetricsWriterState>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MetricsWriter {
+    fn new(dir: PathBuf) -> Self {
+        let shared = Arc::new((
+            Mutex::new(MetricsWriterState {
+                pending: None,
+                next_seq: 0,
+                written_seq: 0,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        let worker_dir = dir.clone();
+        let handle = thread::Builder::new()
+            .name("vt-metrics-writer".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*worker_shared;
+                loop {
+                    let job = {
+                        let mut state = lock.lock().unwrap();
+                        loop {
+                            if let Some(job) = state.pending.take() {
+                                break Some(job);
+                            }
+                            if state.stop {
+                                break None;
+                            }
+                            state = cv.wait(state).unwrap();
+                        }
+                    };
+                    let Some(job) = job else {
+                        break;
+                    };
+                    let result = write_state_atomic(&worker_dir, &job.state)
+                        .and_then(|()| write_last_session(&worker_dir, &job.metrics));
+                    if let Err(error) = result {
+                        eprintln!("stats: failed to update state metrics: {error:#}");
+                    }
+                    let mut state = lock.lock().unwrap();
+                    state.written_seq = state.written_seq.max(job.seq);
+                    cv.notify_all();
+                }
+            })
+            .expect("failed to spawn metrics writer thread");
+        Self {
+            shared,
+            handle: Some(handle),
+        }
+    }
+
+    /// Enqueue the latest metrics snapshot without performing any file I/O.
+    /// Pending snapshots are coalesced (latest wins); a worker write already
+    /// in progress completes first.
+    fn submit(&self, state: HostState, metrics: SessionMetrics) {
+        let (lock, cv) = &*self.shared;
+        let mut shared = lock.lock().unwrap();
+        shared.next_seq = shared.next_seq.wrapping_add(1);
+        let seq = shared.next_seq;
+        shared.pending = Some(MetricsJob {
+            seq,
+            state,
+            metrics,
+        });
+        cv.notify_one();
+    }
+
+    /// Wait until every submitted snapshot has been persisted. Used only on
+    /// the control thread before synchronous state writes/cleanup, never on
+    /// the media loop.
+    fn flush(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut shared = lock.lock().unwrap();
+        let target = shared.next_seq;
+        cv.notify_all();
+        while shared.written_seq < target {
+            shared = cv.wait(shared).unwrap();
+        }
+    }
+}
+
+impl Drop for MetricsWriter {
+    fn drop(&mut self) {
+        self.flush();
+        {
+            let (lock, cv) = &*self.shared;
+            lock.lock().unwrap().stop = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Owns the runtime resources of one running host and cleans them up in
 /// reverse order on every exit path (normal return, error, SIGINT/SIGTERM/SIGHUP).
 pub struct HostLifecycle {
@@ -576,6 +693,7 @@ pub struct HostLifecycle {
     hypr: Hyprland,
     lock: Option<HostLock>,
     state_written: bool,
+    metrics_writer: MetricsWriter,
 }
 
 impl HostLifecycle {
@@ -587,6 +705,7 @@ impl HostLifecycle {
         hypr: Hyprland,
     ) -> Self {
         state.version = STATE_VERSION;
+        let metrics_writer = MetricsWriter::new(dir.clone());
         Self {
             dir,
             state,
@@ -594,6 +713,7 @@ impl HostLifecycle {
             hypr,
             lock: Some(lock),
             state_written: false,
+            metrics_writer,
         }
     }
 
@@ -604,27 +724,30 @@ impl HostLifecycle {
 
     /// Persist state atomically before a side effect and log the state path.
     pub fn write_state(&mut self) -> Result<()> {
+        // Never let an async metrics snapshot race with a synchronous write.
+        self.metrics_writer.flush();
         write_state_atomic(&self.dir, &self.state)?;
         self.state_written = true;
         eprintln!("state: {}", state_path(&self.dir).display());
         Ok(())
     }
 
-    /// Persist state without repeating the `state:` startup log line (used for
-    /// per-interval metrics updates that should stay out of the concise log).
+    /// Persist state without repeating the `state:` startup log line.
     fn write_state_quiet(&mut self) -> Result<()> {
+        self.metrics_writer.flush();
         write_state_atomic(&self.dir, &self.state)?;
         self.state_written = true;
         Ok(())
     }
 
-    /// Record the latest host-side metrics in state so `vt-host status` can
-    /// show current/last session stats. Failures are returned for the caller to
-    /// log as a warning without interrupting the stream.
+    /// Record the latest host-side metrics so `vt-host status` can show
+    /// current/last session stats. The state + last-session fsync-heavy writes
+    /// are coalesced onto the background metrics writer; the caller (media
+    /// loop) never blocks on disk I/O.
     pub fn update_metrics(&mut self, metrics: SessionMetrics) -> Result<()> {
         self.state.session = Some(metrics.clone());
-        self.write_state_quiet()?;
-        write_last_session(&self.dir, &metrics)
+        self.metrics_writer.submit(self.state.clone(), metrics);
+        Ok(())
     }
 
     /// Transactionally create the virtual output: write state with
@@ -772,6 +895,8 @@ impl HostLifecycle {
 
 impl Drop for HostLifecycle {
     fn drop(&mut self) {
+        // Drain any pending metrics write before removing/cleaning up state.
+        self.metrics_writer.flush();
         if self.state.tunnel_added {
             if let Some(serial) = self.state.serial.clone() {
                 eprintln!(
@@ -1071,5 +1196,49 @@ mod tests {
         assert!(!pid_alive(0));
         assert!(proc_start_ticks(std::process::id()).unwrap() > 0);
         assert!(!boot_id().unwrap().is_empty());
+    }
+
+    #[test]
+    fn metrics_writer_persists_state_and_last_session_in_background() {
+        let dir = std::env::temp_dir().join(format!(
+            "vt-metrics-writer-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let writer = MetricsWriter::new(dir.clone());
+        let mut state = sample_state(&dir);
+        state.source = "test-pattern".to_string();
+        state.output = None;
+        state.mode = None;
+        state.output_created = false;
+        state.tunnel_added = false;
+        let metrics1 = SessionMetrics {
+            timestamp: 1_700_000_001.0,
+            session_id: "first".to_string(),
+            capture_fps: 60.0,
+            capture_drops: 0,
+            send_fps: 59.8,
+            send_mbps: 11.9,
+            capture_to_send_avg_ms: 23.0,
+            capture_to_send_max_ms: 30.0,
+            frames_received_tablet: None,
+        };
+        let metrics2 = SessionMetrics {
+            session_id: "second".to_string(),
+            capture_to_send_avg_ms: 24.0,
+            ..metrics1.clone()
+        };
+        let mut state1 = state.clone();
+        state1.session = Some(metrics1.clone());
+        writer.submit(state1, metrics1);
+        state.session = Some(metrics2.clone());
+        writer.submit(state.clone(), metrics2.clone());
+        writer.flush();
+        let loaded = read_state(&dir).unwrap().unwrap();
+        assert_eq!(loaded, state);
+        assert_eq!(read_last_session(&dir), Some(metrics2));
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

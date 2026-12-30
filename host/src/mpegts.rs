@@ -28,7 +28,7 @@ const PID_NULL: u16 = 0x1fff;
 /// PES header) exceeds the 16-bit PES length field (65535). Waiting until that
 /// many bytes have accumulated prevents a mid-PES adaptation stuffing packet
 /// from prematurely terminating a large frame.
-const LENGTH_ZERO_MIN_PES_BYTES: usize = 65_535;
+const LENGTH_ZERO_MIN_PES_BYTES: usize = 65_542;
 
 #[derive(Debug, Default)]
 struct ReaderStats {
@@ -62,6 +62,11 @@ pub struct MpegTsReader<R: Read> {
     /// mode a padding adaptation field is not a safe PES terminator because
     /// the same muxer may pad packets in the middle of an unbounded PES.
     distrust_stuffing_end: bool,
+    /// A pure-stuffing packet may be the final padded TS packet of an
+    /// unbounded PES. Hold it as a tentative end until the next packet proves
+    /// whether it was final (next PES start / EOF) or mid-PES (another payload
+    /// packet for the same PES).
+    pending_stuffing_end: bool,
     stats: ReaderStats,
 }
 
@@ -80,6 +85,7 @@ impl<R: Read> MpegTsReader<R> {
             ready: VecDeque::new(),
             eof: false,
             distrust_stuffing_end: false,
+            pending_stuffing_end: false,
             stats: ReaderStats::default(),
         }
     }
@@ -89,6 +95,7 @@ impl<R: Read> MpegTsReader<R> {
         self.header_parsed = false;
         self.payload_offset = 0;
         self.expected_total = None;
+        self.pending_stuffing_end = false;
         self.pes_buf.clear();
     }
 
@@ -207,12 +214,13 @@ impl<R: Read> MpegTsReader<R> {
         self.parse_header_and_maybe_finish()
     }
 
-    /// Parse an adaptation field, returning the payload offset and whether the
-    /// field is padding (all stuffing / no meaningful optional fields).
-    fn parse_adaptation(packet: &[u8; TS_PACKET_SIZE]) -> Result<(usize, bool)> {
+    /// Parse an adaptation field, returning the payload offset, whether the
+    /// field is padding (all stuffing / no meaningful optional fields), and
+    /// the adaptation flags byte when present.
+    fn parse_adaptation(packet: &[u8; TS_PACKET_SIZE]) -> Result<(usize, bool, Option<u8>)> {
         let adaptation_control = (packet[3] >> 4) & 0x03;
         if adaptation_control & 0x02 == 0 {
-            return Ok((4, false));
+            return Ok((4, false, None));
         }
         let adaptation_len = packet[4] as usize;
         let payload_offset = 5 + adaptation_len;
@@ -223,7 +231,7 @@ impl<R: Read> MpegTsReader<R> {
             // adaptation_field_length == 0 consumes one byte before the
             // payload; FFmpeg uses this when exactly one byte of padding is
             // needed for the final TS packet of a PES.
-            return Ok((payload_offset, true));
+            return Ok((payload_offset, true, None));
         }
         let flags = packet[5];
         let mut consumed = 1usize; // flags byte
@@ -258,7 +266,7 @@ impl<R: Read> MpegTsReader<R> {
         // byte). With meaningful flags (PCR, RAI, discontinuity) padding is
         // only present when stuffing bytes remain after the optional fields.
         let padding = flags == 0 || stuffing_bytes > 0;
-        Ok((payload_offset, padding))
+        Ok((payload_offset, padding, Some(flags)))
     }
 
     fn feed_section(&mut self, pid: u16, payload: &[u8], pusi: bool) {
@@ -361,12 +369,16 @@ impl<R: Read> MpegTsReader<R> {
         if adaptation_control == 0 {
             bail!("MPEG-TS packet has reserved adaptation_field_control");
         }
-        let (offset, padding) = Self::parse_adaptation(packet)?;
+        let (offset, padding, adaptation_flags) = Self::parse_adaptation(packet)?;
 
         // Null packets indicate a CBR/muxrate stream where adaptation padding
         // can also appear in the middle of a PES. Do not treat padding as an
         // end-of-PES marker there; use the next PES start boundary instead.
         if pid == PID_NULL {
+            if self.pending_stuffing_end {
+                self.pending_stuffing_end = false;
+                self.stats.mid_pes_adaptation_packets += 1;
+            }
             self.distrust_stuffing_end = true;
             return Ok(());
         }
@@ -374,11 +386,17 @@ impl<R: Read> MpegTsReader<R> {
         if adaptation_control & 0x01 == 0 || offset >= TS_PACKET_SIZE {
             if self.video_pid == Some(pid) {
                 self.stats.pcr_only_packets += 1;
-                if self.collecting && self.expected_total.is_none() && !padding {
-                    // A PCR/discontinuity-only packet on the video PID in the
-                    // middle of an unbounded PES is a sign of a CBR-style
-                    // muxer that can also pad mid-PES. Do not use padding as
-                    // an end marker for this stream; use the next PES start.
+                let discontinuity = adaptation_flags.is_some_and(|flags| flags & 0x80 != 0);
+                if self.collecting
+                    && self.expected_total.is_none()
+                    && (!padding || discontinuity || adaptation_flags == Some(0))
+                {
+                    // A PCR/discontinuity/pure-stuffing-only packet on the
+                    // video PID in the middle of an unbounded PES is a sign
+                    // of a CBR-style muxer that can also pad mid-PES. Do not
+                    // use padding as an end marker for this stream; use the
+                    // next PES start.
+                    self.pending_stuffing_end = false;
                     self.distrust_stuffing_end = true;
                 }
             }
@@ -407,10 +425,18 @@ impl<R: Read> MpegTsReader<R> {
             if self.collecting {
                 // A new PES starts before the previous one had an explicit end:
                 // this only happens for a length-0 PES (frame > 65535 bytes).
-                // Flush that previous frame now.
+                // Flush that previous frame now. A held pure-stuffing end was
+                // final after all.
                 match self.expected_total {
                     Some(_) => bail!("MPEG-TS PES truncated by next PES packet"),
-                    None => self.finish_current_pes("next-pes")?,
+                    None => {
+                        let reason = if self.pending_stuffing_end {
+                            "stuffing"
+                        } else {
+                            "next-pes"
+                        };
+                        self.finish_current_pes(reason)?;
+                    }
                 }
             }
             return self.start_pes(payload);
@@ -419,19 +445,33 @@ impl<R: Read> MpegTsReader<R> {
             return Ok(());
         }
         self.stats.video_packets += 1;
+        if self.pending_stuffing_end {
+            // A later payload-bearing packet continued the same unbounded
+            // PES: the earlier padded packet was mid-PES, not the final TS
+            // packet. Adapt this stream to distrust stuffing as an end marker
+            // from now on and let the next PES start delimit frames.
+            self.pending_stuffing_end = false;
+            self.stats.mid_pes_adaptation_packets += 1;
+            self.distrust_stuffing_end = true;
+        }
+        let discontinuity = adaptation_flags.is_some_and(|flags| flags & 0x80 != 0);
+        let pure_stuffing = adaptation_flags == Some(0);
         if adaptation_control & 0x02 != 0
             && self.collecting
             && self.expected_total.is_none()
             && !pusi
-            && !padding
+            && (discontinuity || pure_stuffing || !padding)
         {
             // A payload-bearing adaptation field inside an unbounded PES
-            // (e.g. PCR insertion or discontinuity marker) is legal. Preserve
-            // its payload, and mark the stream as one that interleaves
-            // mid-PES adaptation fields so padding cannot be trusted as an
-            // end-of-PES marker.
-            self.stats.mid_pes_adaptation_packets += 1;
-            self.distrust_stuffing_end = true;
+            // (e.g. PCR insertion, discontinuity marker, or pure stuffing) is
+            // legal. Preserve its payload; a discontinuity/meaningful field
+            // cannot be the end marker, and pure stuffing must be held as a
+            // tentative end until the next packet proves it was final.
+            if discontinuity || !padding {
+                self.stats.mid_pes_adaptation_packets += 1;
+                self.distrust_stuffing_end = true;
+                self.pending_stuffing_end = false;
+            }
         }
         self.append_payload(payload)?;
         if padding
@@ -441,10 +481,18 @@ impl<R: Read> MpegTsReader<R> {
             && self.pes_buf.len() >= LENGTH_ZERO_MIN_PES_BYTES
         {
             // FFmpeg pads the final TS packet of an unbounded (length-0) PES
-            // with a stuffing-only adaptation field. Requiring the accumulated
-            // PES to be at least 65535 bytes avoids treating a stray padding
-            // packet early in the PES as the end of the frame.
-            self.finish_current_pes("stuffing")?;
+            // with a stuffing-only adaptation field. Requiring at least
+            // 65_542 accumulated bytes (a length-0 PES needs more than the
+            // 16-bit PES length field: payload + 8 > 65535, plus the 6-byte
+            // start code/length prefix) avoids treating early padding as the
+            // end of the frame. Pure stuffing is tentative: if another TS
+            // packet brings more payload for this PES, the tentative end is
+            // discarded and distrust_stuffing_end is set above.
+            if pure_stuffing && adaptation_flags.is_some() {
+                self.pending_stuffing_end = true;
+            } else {
+                self.finish_current_pes("stuffing")?;
+            }
         }
         Ok(())
     }
@@ -460,7 +508,12 @@ impl<R: Read> MpegTsReader<R> {
                 if self.collecting {
                     let was_unknown = self.header_parsed && self.expected_total.is_none();
                     if was_unknown {
-                        if let Err(error) = self.finish_current_pes("eof") {
+                        let reason = if self.pending_stuffing_end {
+                            "stuffing"
+                        } else {
+                            "eof"
+                        };
+                        if let Err(error) = self.finish_current_pes(reason) {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, error));
                         }
                         continue;
@@ -847,6 +900,36 @@ mod tests {
         assert_eq!(reader.next_frame().unwrap().unwrap(), payload);
         assert_eq!(reader.stats.next_pes_terminated, 0);
         assert!(reader.stats.stuffing_terminated == 0 || reader.stats.stuffing_terminated == 1);
+    }
+
+    #[test]
+    fn length_zero_pes_survives_mid_pes_discontinuity_with_stuffing() {
+        // Regression: a payload-bearing mid-PES adaptation packet with
+        // discontinuity_indicator + stuffing must not be mistaken for the
+        // padded final packet of a length-0 PES.
+        let payload: Vec<u8> = (0..70_000).map(|i| (i * 29 + 5) as u8).collect();
+        let pes = pes_packet(0xe0, &payload, false);
+        let mut stream = Vec::new();
+        let mut offset = 0usize;
+        for index in 0..360usize {
+            stream.extend_from_slice(&ts_packet(256, index == 0, &pes[offset..offset + 184]));
+            offset += 184;
+        }
+        assert!(offset > 65_542);
+        let mid = ts_packet_adaptation(256, false, 0x80, &[], &pes[offset..offset + 100]);
+        assert!(mid[4] as usize > 1, "mid packet must carry stuffing");
+        stream.extend_from_slice(&mid);
+        offset += 100;
+        while offset < pes.len() {
+            let n = (pes.len() - offset).min(184);
+            stream.extend_from_slice(&ts_packet(256, false, &pes[offset..offset + n]));
+            offset += n;
+        }
+        let mut reader = MpegTsReader::new(Cursor::new(stream));
+        let got = reader.next_frame().unwrap().unwrap();
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(got, payload);
+        assert!(reader.next_frame().unwrap().is_none());
     }
 
     #[test]

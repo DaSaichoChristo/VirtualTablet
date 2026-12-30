@@ -43,6 +43,11 @@ const INPUT_PROP_DIRECT: u16 = 0x01;
 const BUS_USB: u16 = 0x03;
 const UINPUT_MAX_NAME_SIZE: usize = 80;
 
+/// libinput derives a tablet's physical size from ABS_X/ABS_Y resolution and
+/// ignores tablets whose resolution is zero ("missing tablet capabilities:
+/// resolution"). Use a plausible units/mm value so the device is accepted.
+const TABLET_RESOLUTION_UNITS_PER_MM: i32 = 10;
+
 // Linux uinput ioctl numbers (asm-generic/x86_64).
 const UI_DEV_CREATE: libc::c_ulong = 0x5501;
 const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
@@ -397,8 +402,8 @@ impl UinputTablet {
             ] {
                 set_keybit(fd, key)?;
             }
-            set_absbit(fd, ABS_X, 0, max_x, 0, 0, 0)?;
-            set_absbit(fd, ABS_Y, 0, max_y, 0, 0, 0)?;
+            set_absbit(fd, ABS_X, 0, max_x, 0, 0, TABLET_RESOLUTION_UNITS_PER_MM)?;
+            set_absbit(fd, ABS_Y, 0, max_y, 0, 0, TABLET_RESOLUTION_UNITS_PER_MM)?;
             set_absbit(fd, ABS_PRESSURE, 0, 8192, 0, 0, 0)?;
             set_absbit(fd, ABS_TILT_X, -9000, 9000, 0, 0, 0)?;
             set_absbit(fd, ABS_TILT_Y, -9000, 9000, 0, 0, 0)?;

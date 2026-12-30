@@ -377,7 +377,10 @@ impl InputBackend for RealBackend {
                 // runtime device rule applies to a live input device.
                 if self.ensure_tablet(PenMapping::Output, out_max_x, out_max_y)
                     && ipc
-                        .associate_tablet_output("Virtual Tablet Stylus", &output)
+                        // Hyprland normalizes input device names to lowercase
+                        // with spaces replaced by dashes; hl.device matches
+                        // against that normalized name, not the uinput name.
+                        .associate_tablet_output("virtual-tablet-stylus", &output)
                         .is_ok()
                 {
                     chose_output = true;
