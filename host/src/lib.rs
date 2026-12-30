@@ -1,10 +1,12 @@
 pub mod adb;
 pub mod annexb;
+pub mod bench;
 pub mod capture;
 pub mod encoder;
 pub mod hyprland;
 pub mod input;
 pub mod mode;
+pub mod mpegts;
 pub mod protocol;
 pub mod server;
 pub mod signals;

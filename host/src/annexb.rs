@@ -114,6 +114,26 @@ impl AccessUnit {
     }
 }
 
+/// Parse a bounded Annex B buffer (e.g. one MPEG-TS PES payload) into one or
+/// more access units. Unlike `AccessUnitReader`, the end of the buffer
+/// terminates the final NAL and final access unit immediately, so no
+/// next-frame lookahead is required.
+pub fn parse_access_units(bytes: &[u8]) -> io::Result<Vec<AccessUnit>> {
+    let mut reader = AnnexBReader::new(bytes);
+    let mut units = Vec::new();
+    let mut current: Vec<Vec<u8>> = Vec::new();
+    while let Some(nal) = reader.next_nal()? {
+        if nal_type(&nal) == Some(9) && !current.is_empty() {
+            units.push(AccessUnit::new(std::mem::take(&mut current)));
+        }
+        current.push(nal);
+    }
+    if !current.is_empty() {
+        units.push(AccessUnit::new(current));
+    }
+    Ok(units)
+}
+
 /// Groups NAL units into access units using the AUD NAL (type 9) as delimiter.
 pub struct AccessUnitReader<R: Read> {
     reader: AnnexBReader<R>,
@@ -280,6 +300,21 @@ mod tests {
     fn empty_input_yields_no_access_units() {
         let mut reader = AccessUnitReader::new(Cursor::new(Vec::<u8>::new()));
         assert_eq!(reader.next_access_unit().unwrap(), None);
+    }
+
+    #[test]
+    fn bounded_buffer_parses_final_access_unit_without_next_aud() {
+        let data = stream_of(&[
+            &[0x09, 0xf0],
+            &[0x67, 0x42, 0x00, 0x1f],
+            &[0x68, 0xce, 0x3c, 0x80],
+            &[0x65, 0x88, 0x84, 0x21, 0xa0],
+        ]);
+        let units = parse_access_units(&data).unwrap();
+        assert_eq!(units.len(), 1);
+        assert!(units[0].keyframe);
+        assert_eq!(units[0].nals.len(), 4);
+        assert_eq!(units[0].parameter_sets().count(), 2);
     }
 
     #[test]

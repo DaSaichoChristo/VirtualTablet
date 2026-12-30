@@ -64,6 +64,26 @@ pub struct EncodeConfig {
     pub realtime: bool,
 }
 
+/// Optional encoder tuning knobs used by the latency benchmark (the default
+/// matches the production host: VAAPI async_depth 1, no low-power, x264
+/// superfast + zerolatency).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderTuning {
+    pub vaapi_async_depth: Option<u32>,
+    pub vaapi_low_power: bool,
+    pub x264_preset: String,
+}
+
+impl Default for EncoderTuning {
+    fn default() -> Self {
+        Self {
+            vaapi_async_depth: Some(1),
+            vaapi_low_power: false,
+            x264_preset: "superfast".to_string(),
+        }
+    }
+}
+
 impl EncodeConfig {
     pub fn gop_frames(&self) -> u32 {
         self.fps.saturating_mul(self.gop_seconds.max(1)).max(1)
@@ -93,11 +113,38 @@ pub enum OutputTarget<'a> {
     File(&'a Path),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamFraming {
+    /// Raw Annex B H.264 (used for files and the legacy `spawn_stream_encoder`).
+    AnnexB,
+    /// MPEG-TS with explicit PES lengths so each access unit is available as
+    /// soon as it is encoded, without waiting for the next frame's AUD.
+    MpegTs,
+}
+
 /// Build the FFmpeg argument vector (without the executable name).
 ///
-/// The output is always raw Annex B H.264 with AUD NALs, Main profile, no
-/// B-frames and a short GOP.
+/// The output is always H.264 with AUD NALs, Main profile, no B-frames and a
+/// short GOP. By default the output is raw Annex B; live streaming uses
+/// `StreamFraming::MpegTs` for lower latency.
 pub fn build_ffmpeg_args(config: &EncodeConfig, output: OutputTarget<'_>) -> Vec<String> {
+    build_ffmpeg_args_with_framing(config, output, StreamFraming::AnnexB)
+}
+
+pub fn build_ffmpeg_args_with_framing(
+    config: &EncodeConfig,
+    output: OutputTarget<'_>,
+    framing: StreamFraming,
+) -> Vec<String> {
+    build_ffmpeg_args_tuned(config, output, framing, &EncoderTuning::default())
+}
+
+pub fn build_ffmpeg_args_tuned(
+    config: &EncodeConfig,
+    output: OutputTarget<'_>,
+    framing: StreamFraming,
+    tuning: &EncoderTuning,
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
     if !matches!(config.input, InputMode::RawVideo { .. }) {
         // In rawvideo mode stdin is the media input, so FFmpeg must not be told
@@ -163,8 +210,14 @@ pub fn build_ffmpeg_args(config: &EncodeConfig, output: OutputTarget<'_>) -> Vec
                 config.bitrate_bps.to_string(),
                 "-rc_mode".into(),
                 "CBR".into(),
-                "-async_depth".into(),
-                "1".into(),
+            ]);
+            if let Some(depth) = tuning.vaapi_async_depth {
+                args.extend(["-async_depth".into(), depth.to_string()]);
+            }
+            if tuning.vaapi_low_power {
+                args.extend(["-low_power".into(), "1".into()]);
+            }
+            args.extend([
                 "-g".into(),
                 config.gop_frames().to_string(),
                 "-bf".into(),
@@ -178,7 +231,7 @@ pub fn build_ffmpeg_args(config: &EncodeConfig, output: OutputTarget<'_>) -> Vec
                 "-c:v".into(),
                 "libx264".into(),
                 "-preset".into(),
-                "superfast".into(),
+                tuning.x264_preset.clone(),
                 "-tune".into(),
                 "zerolatency".into(),
                 "-profile:v".into(),
@@ -214,7 +267,21 @@ pub fn build_ffmpeg_args(config: &EncodeConfig, output: OutputTarget<'_>) -> Vec
             args.push(seconds.to_string());
         }
     }
-    args.extend(["-f".into(), "h264".into()]);
+    match framing {
+        StreamFraming::AnnexB => {
+            args.extend(["-f".into(), "h264".into()]);
+        }
+        StreamFraming::MpegTs => {
+            args.extend([
+                "-flush_packets".into(),
+                "1".into(),
+                "-f".into(),
+                "mpegts".into(),
+                "-omit_video_pes_length".into(),
+                "0".into(),
+            ]);
+        }
+    }
     match output {
         OutputTarget::StdoutPipe => args.push("pipe:1".into()),
         OutputTarget::File(path) => args.push(path.to_string_lossy().into_owned()),
@@ -228,9 +295,31 @@ fn input_options(width: u32, height: u32, fps: u32) -> String {
     format!("size={width}x{height}:rate={fps}")
 }
 
-/// Start an encoder whose raw H.264 output is available on `child.stdout`.
+/// Start an encoder whose raw Annex B H.264 output is available on `child.stdout`.
 pub fn spawn_stream_encoder(config: &EncodeConfig) -> Result<Child> {
-    let args = build_ffmpeg_args(config, OutputTarget::StdoutPipe);
+    spawn_stream_encoder_with_framing(config, StreamFraming::AnnexB, &EncoderTuning::default())
+}
+
+/// Start an encoder whose low-latency MPEG-TS H.264 output is available on
+/// `child.stdout` (see `crate::mpegts::MpegTsReader`).
+pub fn spawn_mpegts_stream_encoder(config: &EncodeConfig) -> Result<Child> {
+    spawn_mpegts_stream_encoder_tuned(config, &EncoderTuning::default())
+}
+
+/// Like `spawn_mpegts_stream_encoder` with explicit benchmark/tuning options.
+pub fn spawn_mpegts_stream_encoder_tuned(
+    config: &EncodeConfig,
+    tuning: &EncoderTuning,
+) -> Result<Child> {
+    spawn_stream_encoder_with_framing(config, StreamFraming::MpegTs, tuning)
+}
+
+fn spawn_stream_encoder_with_framing(
+    config: &EncodeConfig,
+    framing: StreamFraming,
+    tuning: &EncoderTuning,
+) -> Result<Child> {
+    let args = build_ffmpeg_args_tuned(config, OutputTarget::StdoutPipe, framing, tuning);
     let stdin = if matches!(config.input, InputMode::RawVideo { .. }) {
         Stdio::piped()
     } else {
@@ -243,8 +332,31 @@ pub fn spawn_stream_encoder(config: &EncodeConfig) -> Result<Child> {
         .stderr(Stdio::inherit())
         .spawn()
         .with_context(|| format!("failed to start `{}` for H.264 encoding", config.ffmpeg_bin))?;
+    if matches!(config.input, InputMode::RawVideo { .. }) {
+        enlarge_rawvideo_stdin_pipe(&child);
+    }
     Ok(child)
 }
+
+/// Best-effort enlargement of FFmpeg's rawvideo stdin pipe. The default 64 KiB
+/// pipe forces ~140 wakeups/writes for a 1920x1200 BGRX frame; a larger pipe
+/// cuts context switches on the capture -> encoder path without changing data.
+#[cfg(target_os = "linux")]
+fn enlarge_rawvideo_stdin_pipe(child: &Child) {
+    use std::os::fd::AsRawFd;
+    let Some(stdin) = child.stdin.as_ref() else {
+        return;
+    };
+    for size in [1_048_576, 524_288, 262_144, 131_072] {
+        let rc = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, size) };
+        if rc > 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enlarge_rawvideo_stdin_pipe(_child: &Child) {}
 
 /// Start a rawvideo-input encoder whose Annex B H.264 output goes to a file.
 /// The returned child has a piped stdin that the caller must feed and close.
@@ -420,6 +532,50 @@ mod tests {
         let input = file_args.iter().position(|a| a == "-i").unwrap();
         assert!(y < input);
         assert_eq!(arg_value(&file_args, "-t"), Some("5"));
+    }
+
+    #[test]
+    fn mpegts_framing_and_tuning_are_configurable_without_changing_defaults() {
+        let config = EncodeConfig::default();
+        let default_args = build_ffmpeg_args(&config, OutputTarget::StdoutPipe);
+        assert!(default_args.contains(&"h264".to_string()));
+        assert!(!default_args.contains(&"mpegts".to_string()));
+        assert_eq!(arg_value(&default_args, "-async_depth"), Some("1"));
+
+        let tuning = EncoderTuning {
+            vaapi_async_depth: Some(2),
+            vaapi_low_power: true,
+            x264_preset: "ultrafast".to_string(),
+        };
+        let mpegts = build_ffmpeg_args_tuned(
+            &config,
+            OutputTarget::StdoutPipe,
+            StreamFraming::MpegTs,
+            &tuning,
+        );
+        assert!(mpegts.windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"));
+        assert_eq!(mpegts.last().map(String::as_str), Some("pipe:1"));
+        assert_eq!(arg_value(&mpegts, "-omit_video_pes_length"), Some("0"));
+        assert_eq!(arg_value(&mpegts, "-flush_packets"), Some("1"));
+        assert_eq!(arg_value(&mpegts, "-async_depth"), Some("2"));
+        assert_eq!(arg_value(&mpegts, "-low_power"), Some("1"));
+
+        let x264 = EncodeConfig {
+            encoder: EncoderKind::X264,
+            ..EncodeConfig::default()
+        };
+        let x264_args = build_ffmpeg_args_tuned(
+            &x264,
+            OutputTarget::StdoutPipe,
+            StreamFraming::MpegTs,
+            &tuning,
+        );
+        assert_eq!(arg_value(&x264_args, "-preset"), Some("ultrafast"));
+        assert_eq!(arg_value(&x264_args, "-tune"), Some("zerolatency"));
+        assert!(x264_args
+            .windows(2)
+            .any(|w| w[0] == "-f" && w[1] == "mpegts"));
+        assert_eq!(x264_args.last().map(String::as_str), Some("pipe:1"));
     }
 
     #[test]

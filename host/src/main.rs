@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use vt_host::adb;
+use vt_host::bench::{self, BenchOptions, BenchVariant};
 use vt_host::capture::{self, CaptureStats, CaptureTarget, LatestFrame};
 use vt_host::encoder::{
     record_to_file, spawn_raw_encoder_to_file, EncodeConfig, EncoderKind, InputMode,
@@ -61,6 +62,8 @@ enum Command {
     Record(RecordArgs),
     /// Capture N frames from an existing Hyprland output as PPM images (no tablet)
     Capture(CaptureArgs),
+    /// Device-free encoder latency benchmark (no Hyprland, ADB, or tablet)
+    LatencyBench(LatencyBenchArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -419,6 +422,202 @@ struct CaptureArgs {
     fps: u32,
 }
 
+fn is_valid_x264_preset(preset: &str) -> bool {
+    matches!(
+        preset,
+        "ultrafast"
+            | "superfast"
+            | "veryfast"
+            | "faster"
+            | "fast"
+            | "medium"
+            | "slow"
+            | "slower"
+            | "veryslow"
+            | "placebo"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BenchEncoderChoice {
+    Both,
+    Vaapi,
+    X264,
+}
+
+#[derive(Debug, Clone, Args)]
+struct LatencyBenchArgs {
+    #[arg(long, default_value_t = 1920)]
+    width: u32,
+    #[arg(long, default_value_t = 1200)]
+    height: u32,
+    #[arg(long, default_value_t = 60)]
+    fps: u32,
+    /// Target bitrate in bits/s; accepts k/M suffixes (e.g. 12M, 8000k)
+    #[arg(long, default_value = "12M", value_parser = parse_bitrate)]
+    bitrate: u64,
+    /// Keyframe interval in seconds
+    #[arg(long, default_value_t = 1)]
+    gop_seconds: u32,
+    /// Encoder(s) to benchmark
+    #[arg(long, value_enum, default_value_t = BenchEncoderChoice::Both)]
+    encoder: BenchEncoderChoice,
+    /// Number of measured frames per variant
+    #[arg(long, default_value_t = 300)]
+    frames: u32,
+    /// Warmup frames excluded from the distribution
+    #[arg(long, default_value_t = 30)]
+    warmup: u32,
+    /// Feed frames as fast as possible instead of pacing at --fps
+    #[arg(long)]
+    unpaced: bool,
+    /// libx264 preset for x264 variants
+    #[arg(long, default_value = "superfast")]
+    x264_preset: String,
+    /// VAAPI -async_depth (0 omits the option; default 1 matches the host)
+    #[arg(long, default_value_t = 1)]
+    async_depth: u32,
+    /// Request h264_vaapi -low_power 1 (only some platforms support it)
+    #[arg(long)]
+    low_power: bool,
+    /// Run the built-in comparison matrix (VAAPI async_depth/low_power + x264 presets)
+    #[arg(long)]
+    variants: bool,
+    /// VAAPI render node
+    #[arg(long, default_value = "/dev/dri/renderD128")]
+    vaapi_device: String,
+    /// FFmpeg executable
+    #[arg(long = "ffmpeg", default_value = "ffmpeg")]
+    ffmpeg_bin: String,
+    /// Optionally write the summary table as CSV
+    #[arg(long)]
+    csv: Option<PathBuf>,
+}
+
+fn run_latency_bench(args: LatencyBenchArgs) -> Result<()> {
+    if !(64..=7680).contains(&args.width) || !(64..=4320).contains(&args.height) {
+        bail!(
+            "unsupported size {}x{} (allowed: width 64..7680, height 64..4320)",
+            args.width,
+            args.height
+        );
+    }
+    if !args.width.is_multiple_of(2) || !args.height.is_multiple_of(2) {
+        bail!(
+            "width and height must be even for H.264 4:2:0 (got {}x{})",
+            args.width,
+            args.height
+        );
+    }
+    if !(1..=120).contains(&args.fps) {
+        bail!("fps must be between 1 and 120 (got {})", args.fps);
+    }
+    if !(100_000..=200_000_000).contains(&args.bitrate) {
+        bail!(
+            "bitrate must be between 100000 and 200000000 bits/s (got {})",
+            args.bitrate
+        );
+    }
+    if !(1..=10).contains(&args.gop_seconds) {
+        bail!(
+            "gop-seconds must be between 1 and 10 (got {})",
+            args.gop_seconds
+        );
+    }
+    if args.frames == 0 || args.frames > 100_000 {
+        bail!("frames must be between 1 and 100000 (got {})", args.frames);
+    }
+    if args.warmup > 100_000 {
+        bail!("warmup must be at most 100000 (got {})", args.warmup);
+    }
+    if !is_valid_x264_preset(&args.x264_preset) {
+        bail!(
+            "x264-preset must be one of ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow, placebo (got `{}`)",
+            args.x264_preset
+        );
+    }
+    let async_depth = if args.async_depth == 0 {
+        None
+    } else {
+        Some(args.async_depth)
+    };
+    let vaapi_variant = |name: String, depth: Option<u32>, low_power: bool| BenchVariant {
+        name,
+        ..BenchVariant::vaapi("", depth, low_power)
+    };
+    let depth_name = |depth: Option<u32>| match depth {
+        Some(depth) => format!("ad{depth}"),
+        None => "default".to_string(),
+    };
+    let variants: Vec<BenchVariant> = if args.variants {
+        let mut list = Vec::new();
+        if matches!(
+            args.encoder,
+            BenchEncoderChoice::Both | BenchEncoderChoice::Vaapi
+        ) {
+            list.push(BenchVariant::vaapi("vaapi-ad1", Some(1), false));
+            list.push(BenchVariant::vaapi("vaapi-ad2", Some(2), false));
+            list.push(BenchVariant::vaapi("vaapi-default", None, false));
+            list.push(BenchVariant::vaapi("vaapi-ad1-lowpower", Some(1), true));
+        }
+        if matches!(
+            args.encoder,
+            BenchEncoderChoice::Both | BenchEncoderChoice::X264
+        ) {
+            list.push(BenchVariant::x264("x264-superfast", "superfast"));
+            list.push(BenchVariant::x264("x264-ultrafast", "ultrafast"));
+        }
+        list
+    } else {
+        match args.encoder {
+            BenchEncoderChoice::Vaapi => vec![vaapi_variant(
+                format!(
+                    "vaapi-{}{}",
+                    depth_name(async_depth),
+                    if args.low_power { "-lowpower" } else { "" }
+                ),
+                async_depth,
+                args.low_power,
+            )],
+            BenchEncoderChoice::X264 => {
+                vec![BenchVariant::x264(
+                    &format!("x264-{}", args.x264_preset),
+                    &args.x264_preset,
+                )]
+            }
+            BenchEncoderChoice::Both => vec![
+                vaapi_variant(
+                    format!(
+                        "vaapi-{}{}",
+                        depth_name(async_depth),
+                        if args.low_power { "-lowpower" } else { "" }
+                    ),
+                    async_depth,
+                    args.low_power,
+                ),
+                BenchVariant::x264(&format!("x264-{}", args.x264_preset), &args.x264_preset),
+            ],
+        }
+    };
+    let options = BenchOptions {
+        width: args.width,
+        height: args.height,
+        fps: args.fps,
+        bitrate_bps: args.bitrate,
+        gop_seconds: args.gop_seconds,
+        frames: args.frames as usize,
+        warmup_frames: args.warmup as usize,
+        paced: !args.unpaced,
+        ffmpeg_bin: args.ffmpeg_bin,
+        vaapi_device: args.vaapi_device,
+    };
+    let reports = bench::run_variants(&options, &variants)?;
+    if let Some(path) = &args.csv {
+        bench::write_reports_csv(path, &reports)?;
+    }
+    Ok(())
+}
+
 fn parse_bitrate(value: &str) -> std::result::Result<u64, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -475,6 +674,7 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Status => run_status(&runtime_dir),
         Command::Stop => run_stop(&cli.adb, &hypr, &runtime_dir),
         Command::Capture(args) => run_capture(&hypr, args).map(|_| 0),
+        Command::LatencyBench(args) => run_latency_bench(args).map(|_| 0),
     }
 }
 

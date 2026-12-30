@@ -3,12 +3,12 @@
 //! One tablet connects at a time. Each connection performs a JSON handshake,
 //! then the host streams binary media frames (SPS, PPS, then access units).
 
-use crate::annexb::{nal_type, AccessUnit, AccessUnitReader};
+use crate::annexb::{nal_type, parse_access_units, AccessUnit};
 use crate::capture::{
     spawn_capture, CaptureHandle, CaptureStats, CaptureStatus, CaptureTarget, FrameStamp,
     LatestFrame,
 };
-use crate::encoder::{spawn_stream_encoder, EncodeConfig};
+use crate::encoder::{spawn_mpegts_stream_encoder, EncodeConfig};
 use crate::input::{
     negotiate_input, raw_is_input_line, spawn_input_session, InputGeometry, InputHost,
     InputPipeline, InputRoute, InputSession, InputSessionConfig, PenMapping, RejectLogger,
@@ -802,6 +802,15 @@ fn handle_connection<C: SessionController>(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct QueuedFrame {
+    stamp: FrameStamp,
+    /// When the capture frame was handed to the encoder stdin writer (just
+    /// before `write_all`). The interval to the AU read includes pipe write and
+    /// encoder latency.
+    handed_at: Instant,
+}
+
 struct LatencyStats {
     samples: u64,
     total_ms: f64,
@@ -844,26 +853,80 @@ impl LatencyStats {
     }
 }
 
+struct StageLatencies {
+    capture: LatencyStats,
+    encode: LatencyStats,
+    send: LatencyStats,
+}
+
+impl StageLatencies {
+    fn new() -> Self {
+        Self {
+            capture: LatencyStats::new(),
+            encode: LatencyStats::new(),
+            send: LatencyStats::new(),
+        }
+    }
+
+    fn record(&mut self, capture_ms: f64, encode_ms: f64, send_ms: f64) {
+        self.capture.record(capture_ms);
+        self.encode.record(encode_ms);
+        self.send.record(send_ms);
+    }
+
+    fn reset(&mut self) {
+        self.capture.reset();
+        self.encode.reset();
+        self.send.reset();
+    }
+
+    fn log_fields(&self) -> String {
+        format!(
+            "capture_ms_avg={:.2} capture_ms_max={:.2} encode_ms_avg={:.2} encode_ms_max={:.2} send_ms_avg={:.2} send_ms_max={:.2}",
+            self.capture.avg_ms(),
+            self.capture.max_ms(),
+            self.encode.avg_ms(),
+            self.encode.max_ms(),
+            self.send.avg_ms(),
+            self.send.max_ms(),
+        )
+    }
+}
+
+type AuMessage = (std::io::Result<Option<AccessUnit>>, Instant);
+
 fn spawn_au_reader(
     stdout: impl Read + Send + 'static,
-) -> (
-    Receiver<std::io::Result<Option<AccessUnit>>>,
-    thread::JoinHandle<()>,
-) {
+) -> (Receiver<AuMessage>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let mut reader = AccessUnitReader::new(stdout);
+        let mut reader = crate::mpegts::MpegTsReader::new(stdout);
         loop {
-            let message = reader.next_access_unit();
-            let terminal = match &message {
-                Ok(Some(_)) => false,
-                Ok(None) | Err(_) => true,
-            };
-            if tx.send(message).is_err() {
-                break;
-            }
-            if terminal {
-                break;
+            match reader.next_frame() {
+                Ok(Some(payload)) => {
+                    let read_at = Instant::now();
+                    match parse_access_units(&payload) {
+                        Ok(units) => {
+                            for au in units {
+                                if tx.send((Ok(Some(au)), read_at)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send((Err(error), read_at));
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send((Ok(None), Instant::now()));
+                    break;
+                }
+                Err(error) => {
+                    let _ = tx.send((Err(error), Instant::now()));
+                    break;
+                }
             }
         }
     });
@@ -930,7 +993,7 @@ fn stream_frames<C: SessionController>(
     let stats_interval = config.stats_interval.max(Duration::from_millis(1));
     let source_label = plan.source_label.clone();
 
-    let mut child = spawn_stream_encoder(encode)?;
+    let mut child = spawn_mpegts_stream_encoder(encode)?;
     let encoder_pid = child.id();
     eprintln!("encoder: started pid={encoder_pid} session={session_id}");
     let stdout = match child.stdout.take() {
@@ -951,7 +1014,7 @@ fn stream_frames<C: SessionController>(
     let mut capture_status: Option<CaptureStatus> = None;
     let mut sink: Option<Arc<LatestFrame>> = None;
     let mut writer_handle: Option<thread::JoinHandle<()>> = None;
-    let timestamps: Arc<Mutex<VecDeque<FrameStamp>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let timestamps: Arc<Mutex<VecDeque<QueuedFrame>>> = Arc::new(Mutex::new(VecDeque::new()));
     let writer_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     if let Some(target) = &plan.capture {
@@ -985,8 +1048,13 @@ fn stream_frames<C: SessionController>(
                 .spawn(move || {
                     while let Some(frame) = writer_sink.take(&writer_stop) {
                         // Push before writing so the output AU can never outrun its
-                        // timestamp (no B-frames => strict FIFO mapping).
-                        writer_timestamps.lock().unwrap().push_back(frame.stamp);
+                        // timestamp (no B-frames => strict FIFO mapping). `handed_at`
+                        // marks the capture -> encoder-stdin-writer boundary.
+                        let handed_at = Instant::now();
+                        writer_timestamps.lock().unwrap().push_back(QueuedFrame {
+                            stamp: frame.stamp,
+                            handed_at,
+                        });
                         let write_result = encoder_stdin.write_all(&frame.data);
                         writer_sink.recycle(frame.data);
                         if let Err(error) = write_result {
@@ -1020,6 +1088,8 @@ fn stream_frames<C: SessionController>(
         let mut last_capture_dropped: u64 = 0;
         let mut latency = LatencyStats::new();
         let mut total_latency = LatencyStats::new();
+        let mut stage_latency = StageLatencies::new();
+        let mut total_stage_latency = StageLatencies::new();
         let mut client_gone = false;
 
         eprintln!(
@@ -1141,7 +1211,7 @@ fn stream_frames<C: SessionController>(
             }
 
             match au_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Ok(Some(au))) => {
+                Ok((Ok(Some(au)), au_read_at)) => {
                     let sps_now = au.nals.iter().find(|nal| nal_type(nal) == Some(7)).cloned();
                     let pps_now = au.nals.iter().find(|nal| nal_type(nal) == Some(8)).cloned();
                     match (&sent_sps, &sent_pps) {
@@ -1217,7 +1287,7 @@ fn stream_frames<C: SessionController>(
                     };
                     let fallback_pts = (frames_sent as u128 * 1_000_000u128 / fps as u128) as u64;
                     let pts_us = if live {
-                        stamp.map(|s| s.pts_us).unwrap_or(fallback_pts)
+                        stamp.map(|s| s.stamp.pts_us).unwrap_or(fallback_pts)
                     } else {
                         fallback_pts
                     };
@@ -1244,11 +1314,26 @@ fn stream_frames<C: SessionController>(
                     let sent_at = Instant::now();
                     frames_sent += 1;
                     bytes_sent += packet.len() as u64;
-                    if let Some(stamp) = stamp {
-                        let latency_ms =
-                            sent_at.duration_since(stamp.captured_at).as_secs_f64() * 1000.0;
+                    if let Some(frame) = stamp {
+                        let latency_ms = sent_at
+                            .saturating_duration_since(frame.stamp.captured_at)
+                            .as_secs_f64()
+                            * 1000.0;
                         latency.record(latency_ms);
                         total_latency.record(latency_ms);
+                        let capture_ms = frame
+                            .handed_at
+                            .saturating_duration_since(frame.stamp.captured_at)
+                            .as_secs_f64()
+                            * 1000.0;
+                        let encode_ms = au_read_at
+                            .saturating_duration_since(frame.handed_at)
+                            .as_secs_f64()
+                            * 1000.0;
+                        let send_ms =
+                            sent_at.saturating_duration_since(au_read_at).as_secs_f64() * 1000.0;
+                        stage_latency.record(capture_ms, encode_ms, send_ms);
+                        total_stage_latency.record(capture_ms, encode_ms, send_ms);
                     }
                     if stream_started.is_none() {
                         stream_started = Some(Instant::now());
@@ -1259,7 +1344,7 @@ fn stream_frames<C: SessionController>(
                         );
                     }
                 }
-                Ok(Ok(None)) => {
+                Ok((Ok(None), _)) => {
                     if let Some(status) = &capture_status {
                         if let Some(error) = status.error() {
                             bail!("{error}");
@@ -1282,7 +1367,7 @@ fn stream_frames<C: SessionController>(
                     }
                     break;
                 }
-                Ok(Err(error)) => {
+                Ok((Err(error), _)) => {
                     bail!("reading encoder output: {error}");
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -1319,8 +1404,9 @@ fn stream_frames<C: SessionController>(
                     } else {
                         (0.0, 0, 0, 0.0, 0.0)
                     };
+                let stage_fields = stage_latency.log_fields();
                 eprintln!(
-                    "stream: {:.1} fps, {:.2} Mbps, {} frames total, {} keyframe request(s), send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_drops_interval={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} color={}",
+                    "stream: {:.1} fps, {:.2} Mbps, {} frames total, {} keyframe request(s), send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_drops_interval={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={}",
                     send_fps,
                     send_mbps,
                     frames_sent,
@@ -1332,6 +1418,7 @@ fn stream_frames<C: SessionController>(
                     capture_drops_interval,
                     lat_avg,
                     lat_max,
+                    stage_fields,
                     COLOR_LOG_LABEL
                 );
                 if let Some(input) = &input_session {
@@ -1374,6 +1461,7 @@ fn stream_frames<C: SessionController>(
                 }
                 record_session_metrics(controller, &metrics);
                 latency.reset();
+                stage_latency.reset();
                 last_rate_log = now;
                 last_rate_frames = frames_sent;
                 last_rate_bytes = bytes_sent;
@@ -1396,8 +1484,9 @@ fn stream_frames<C: SessionController>(
                 } else {
                     (0.0, 0)
                 };
+            let stage_fields = total_stage_latency.log_fields();
             eprintln!(
-                "stream summary: {} frames, {:.2} MB sent, {:.1} s, {:.1} fps average, send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} color={}",
+                "stream summary: {} frames, {:.2} MB sent, {:.1} s, {:.1} fps average, send_fps={:.2} send_mbps={:.2} capture_fps={:.2} capture_drops={} capture_to_send_avg_ms={:.2} capture_to_send_max_ms={:.2} {} color={}",
                 frames_sent,
                 bytes_sent as f64 / 1_000_000.0,
                 elapsed,
@@ -1408,6 +1497,7 @@ fn stream_frames<C: SessionController>(
                 capture_drops,
                 total_latency.avg_ms(),
                 total_latency.max_ms(),
+                stage_fields,
                 COLOR_LOG_LABEL
             );
             final_metrics = SessionMetrics {
