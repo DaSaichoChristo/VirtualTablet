@@ -65,6 +65,8 @@ interface StreamListener {
     fun onStreamStarted(width: Int, height: Int, fps: Int, decoderName: String, sessionId: String?)
     fun onStats(stats: StreamStats)
     fun onFatal(message: String)
+    /** Session ended with close_on_end enabled; reason is "stream_ended" or "connection_lost". */
+    fun onClosed(reason: String)
     /** Host granted (or, with null, revoked due to connection end) M4 input. */
     fun onInputGranted(grant: InputGrant?) {}
 }
@@ -90,7 +92,8 @@ class StreamSession(
     private val port: Int,
     private val token: String,
     private val device: DeviceSummary,
-    private val listener: StreamListener
+    private val listener: StreamListener,
+    private val closeOnEnd: Boolean = true
 ) {
     private val running = AtomicBoolean(true)
     @Volatile
@@ -170,9 +173,14 @@ class StreamSession(
                 val streamed = connectAndStream()
                 if (!running.get()) return
                 if (streamed) failures = 0
-                failures++
                 lastSessionId = null
                 lastError = "stream ended (host closed connection)"
+                if (closeOnEnd) {
+                    Log.i(TAG, "session closed: reason=stream_ended (host closed stream)")
+                    listener.onClosed("stream_ended")
+                    return
+                }
+                failures++
                 reportWaiting("Stream ended — reconnecting…")
                 if (!sleepInterruptibly(backoffDelayMs(failures))) return
             } catch (fatal: FatalSessionException) {
@@ -185,6 +193,11 @@ class StreamSession(
                 val detail = error.message?.takeIf { it.isNotBlank() }
                 lastError = "${error.javaClass.simpleName}: ${detail ?: "no details"}"
                 lastSessionId = null
+                if (closeOnEnd) {
+                    Log.i(TAG, "session closed: reason=connection_lost error=$lastError")
+                    listener.onClosed("connection_lost")
+                    return
+                }
                 failures++
                 reportWaiting("Waiting for host on 127.0.0.1:$port…")
                 if (!sleepInterruptibly(backoffDelayMs(failures))) return

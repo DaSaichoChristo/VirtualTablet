@@ -34,6 +34,8 @@ import kotlin.math.round
  * Full-screen viewer for a Virtual Tablet stream.
  *
  * Started by vt-host with `--ei port`, `--es token` and optional `--ez show_stats`.
+ * `close_on_end` (default true) finishes the activity when the stream ends or the
+ * connection is lost instead of reconnecting.
  * The activity owns the SurfaceView and UI only; transport, decoding and reconnects
  * live in StreamSession.
  */
@@ -46,6 +48,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var port = 27100
     private var token = ""
     private var showStats = true
+    private var closeOnEnd = true
 
     private var session: StreamSession? = null
     private var streamActive = false
@@ -137,6 +140,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
+        override fun onClosed(reason: String) {
+            Log.i(TAG, "onClosed: reason=$reason — finishing activity")
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                finish()
+            }
+        }
+
         override fun onInputGranted(grant: InputGrant?) {
             mainHandler.post {
                 if (isFinishing || isDestroyed || !resumed) return@post
@@ -152,6 +163,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         port = intent.getIntExtra("port", 27100)
         token = intent.getStringExtra("token") ?: ""
         showStats = intent.getBooleanExtra("show_stats", true)
+        closeOnEnd = intent.getBooleanExtra("close_on_end", true)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.setDecorFitsSystemWindows(false)
@@ -457,7 +469,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             port = port,
             token = token,
             device = describeDevice(),
-            listener = listener
+            listener = listener,
+            closeOnEnd = closeOnEnd
         )
         inputController.onSessionAttached(newSession.connectionWriter)
         session = newSession
