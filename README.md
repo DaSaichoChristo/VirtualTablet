@@ -1,3 +1,6 @@
+# Notes from me 
+This is a fully slop project that I did. I j
+
 # Virtual Tablet
 
 Extend a Linux laptop desktop (Hyprland / Omarchy) onto an Android tablet as a
@@ -13,111 +16,6 @@ low-latency virtual second monitor over a USB-C cable.
   M3 adds optional `hello.device` physical-mode/refresh capabilities without
   changing protocol v1 framing.
 - **Version:** `0.5.0-m5` (host binary, Android APK, README, dist manifest).
-
-## Status: M5 — keyboard, gestures, and touch/stylus input
-
-M5 adds hardware-keyboard capture and host-side two-finger scroll gestures on
-top of M4's touch/active-stylus/eraser input, over the existing client → host
-JSON channel without changing video framing or protocol version 1. Key events
-use Linux evdev keycodes and a shared host-run-scoped uinput keyboard; gestures
-are interpreted host-side from existing multi-touch `input` messages (scroll on
-the pointer's mouse, no new message type). Soft keyboard/IME is deferred (M6).
-Touch maps to the Hyprland pointer on the owned `vt-*` output; stylus
-pressure/tilt/hover maps to an ephemeral uinput tablet. Input is negotiated
-through optional `hello.input` / `stream_start.input` fields and is never
-required for streaming; a keyboard-only grant still emits `stream_start.input`
-with `"keyboard":true` and streams video normally (see `protocol/README.md` and
-`docs/m5-architecture.md`).
-
-Host display scale flag on `start` (and `record --source hyprland` when it
-creates a temporary output):
-
-- `--scale SCALE` (default `1.0`, finite `1.0..=3.0`, fractional values such as
-  `1.25`, `1.5`, `2.0` supported): configures the Hyprland headless output with
-  `hl.monitor(... scale = SCALE)` so desktop content appears larger on the
-  tablet as a HiDPI display. The captured video stream and `stream_start` keep
-  the negotiated physical dimensions (e.g. `1920x1200`); input geometry uses
-  the Hyprland logical size `floor(physical / scale)` (e.g. `1280x800` for
-  `1920x1200` at `1.5`). Invalid values are rejected before any output,
-  tunnel, or state side effect, and the chosen scale is recorded in
-  `state.json` / `status` and recovery logs.
-
-Host input flags on `start`:
-
-- `--input auto|off` (default `auto`): `off` is a hard disable (no probe, no
-  grant, no actions, no real input device). Probe failures degrade to
-  video-only.
-- `--input-sink auto|fake` and `--input-log PATH`: `fake` never opens
-  `/dev/uinput` or the Hyprland IPC pointer path; it writes deterministic JSONL
-  actions (`pointer_move`, `pointer_button`, `modifiers`, `tablet`, `key`,
-  `scroll`, `release_all`) to `PATH` (created/truncated `0600`).
-- `--palm-rejection pen|off` (default `pen`) and `--palm-guard-ms N` (default
-  `150`, range `0..=2000`): pen-priority palm suppression with settling guard.
-- `--scroll-threshold-px N` (default `4`, range `0..=10000`): minimum centroid
-  movement before a two-finger scroll action is emitted.
-- `--force-no-input touch|pen|keyboard|all` (or
-  `VT_FAKE_NO_INPUT=touch|pen|keyboard|all`): deterministic backend-unavailable
-  simulation, distinct from `--input off`. Logs `input: backend ...
-  touch=unavailable pen=unavailable keyboard=unavailable ...`, omits or narrows
-  the grant, creates no device for the forced backend, and still streams video.
-  The whole `stream_start.input` object is omitted only when no capability
-  (touch, pen, eraser, or keyboard) is granted.
-- Fake-sink geometry for `--source test-pattern --no-adb` is pinned at virtual
-  origin `0,0` with the negotiated stream `width x height` and scale `1`
-  (pen mapping `output`); see `docs/m4-findings.md`. This makes
-  `pointer_move`/`tablet` coordinates exact and assertable in device-free
-  tests.
-
-Input devices require `/dev/uinput` writable by the desktop user (never run
-the host as root). See `scripts/setup-host.sh` for the read-only prerequisite
-check and udev/module/group guidance.
-
-### M3 daily-use hardening (base)
-
-Working end to end on the real tablet (XP-Pen Magic Note Pad, Android 14) plus
-device-free loopback/safety tests:
-
-- **Negotiation (after `hello`, before `stream_start`):** default `--mode auto`
-  selects the tablet's reported landscape-canonical physical mode and a
-  supported refresh rate closest to `--target-fps` (default 60, ties prefer
-  60 Hz, fallback to current `refresh_hz`). Missing/invalid tablet modes fall
-  back to `1920x1200@60`. `--mode fixed` reproduces M2 exact behavior
-  (`--width/--height/--fps`, ignoring tablet mode/caps/target-fps).
-- **Output lifecycle:** a provisional output exists before the first hello
-  (state/status show it); reconnects with the same mode reuse it; a different
-  negotiated mode recreates a **new** owned `vt-<pid>-<hex>` output only
-  between sessions, with atomic state updates and failure cleanup. Never during
-  an active stream.
-- **Lifecycle:** app reports physical mode/refresh capabilities and stops the
-  decoder/session promptly on background/sleep (`onPause`/`onStop`), recreating
-  decoder and reconnecting on resume; host survives client loss. Host restart
-  (`vt-host start`) stale-recovers exact old resources, picks a new port/token,
-  force-stops and relaunches the app. ADB unplug/replug auto-restores only the
-  exact `tcp:<port>` reverse mapping and relaunches the app (never
-  `--remove-all`).
-- **Color:** H.264 Main with BT.709 primaries/transfer/matrix and limited (`tv`)
-  range in VUI; `stream_start` JSON `color` object and `color=bt709/tv` in
-  host `stream_start`/`streaming`/periodic `stream:`/`stream summary:` logs and
-  `--stats-file`. Android does not override decoder color metadata.
-- **Stats/logs:** periodic 5 s logs (configurable) with capture/send fps, drops,
-  latency, color; `--stats-file` JSONL interval + final summary; `--verbose`
-  optional per-frame/NAL tracing to stderr only; `status` includes last session
-  metrics.
-- **Packaging/setup:** `scripts/setup-host.sh`, `scripts/package.sh`, dist
-  layout, checksums, and clean-checkout/reboot documentation.
-- **Testability:** deterministic loopback negotiation/recreation/stats/ADB
-  replug tests with fake `hyprctl`/`adb`; documented animated-window soak
-  stimulus and chart procedure.
-
-Pinned contracts (startup order, mode rules, output recreation, color markers,
-stats JSONL schema, ADB unplug/replug, host restart, packaging, protocol) are in
-[`docs/m3-architecture.md`](docs/m3-architecture.md). Touch and stylus input
-are deferred to M4. Landscape-only rotation limitation: the app is locked to
-`screenLandscape` (reverse landscape/180° is handled by the system; portrait is
-not supported); see [docs/m3-architecture.md](docs/m3-architecture.md).
-
-M2/M1 measurements are in [`docs/m1-findings.md`](docs/m1-findings.md) and
-[`docs/m0-findings.md`](docs/m0-findings.md).
 
 ## Prerequisites
 
