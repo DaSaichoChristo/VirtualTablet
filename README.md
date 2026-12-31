@@ -1,5 +1,5 @@
 # Notes from me 
-This is a fully slop project that I did. I j
+This is a fully slop project that I did.
 
 # Virtual Tablet
 
